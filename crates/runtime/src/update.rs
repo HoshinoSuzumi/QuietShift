@@ -8,6 +8,8 @@ use std::{
 pub struct Updater {
     pub pending: Option<Version>,
     pub message: String,
+    pub state: &'static str,
+    pub checked_at: Option<String>,
     pub busy: bool,
     pub next: Instant,
     pub version: Option<Version>,
@@ -37,15 +39,15 @@ impl Updater {
             Some(cur) if is_newer(cur, &v.active) => Some(v.active),
             _ => None,
         });
-        let message = if pending.is_some() {
-            "更新已就绪"
-        } else {
-            "尚未检查"
-        }
-        .into();
+        let (state, message) = match &pending {
+            Some(ver) => ("ready", format!("v{ver} 已就绪")),
+            None => ("idle", "尚未检查".into()),
+        };
         Self {
             pending,
             message,
+            state,
+            checked_at: None,
             busy: false,
             next: Instant::now() + Duration::from_secs(40),
             version,
@@ -60,6 +62,7 @@ impl Updater {
             return Err("请先配置由可信发布者签名的更新源".into());
         }
         self.busy = true;
+        self.state = "checking";
         self.message = "正在检查签名与组件…".into();
         self.next = Instant::now() + Duration::from_secs(6 * 3600);
         std::thread::spawn(move || {
@@ -67,6 +70,33 @@ impl Updater {
             let _ = tx.send(Msg::Download(result));
         });
         Ok(())
+    }
+    pub fn complete(&mut self, res: Res<Option<Version>>, checked_at: String) -> Res<()> {
+        self.busy = false;
+        self.checked_at = Some(checked_at);
+        match res {
+            Ok(Some(n)) => {
+                self.message = format!("v{n} 已就绪");
+                self.pending = Some(n);
+                self.state = "ready";
+                Ok(())
+            }
+            Ok(None) => {
+                if let Some(p) = &self.pending {
+                    self.message = format!("v{p} 已就绪");
+                    self.state = "ready";
+                } else {
+                    self.message = "已是最新版本".into();
+                    self.state = "up_to_date";
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.state = "error";
+                self.message = "更新检查失败".into();
+                Err(format!("更新检查失败，{e}"))
+            }
+        }
     }
     pub fn ready(&self, rollback: bool) -> Res<()> {
         if self.busy {
@@ -129,4 +159,55 @@ fn download(source: &str) -> Res<Option<Version>> {
         save(&data().join("pending.json"), ver)?
     }
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_updater() -> Updater {
+        Updater {
+            pending: None,
+            message: "尚未检查".into(),
+            state: "idle",
+            checked_at: None,
+            busy: true,
+            next: Instant::now(),
+            version: None,
+            previous: None,
+        }
+    }
+
+    #[test]
+    fn updater_complete_transitions_states_and_preserves_ready() {
+        let mut u = test_updater();
+        assert!(u.complete(Ok(None), "08:00:00".into()).is_ok());
+        assert_eq!(u.state, "up_to_date");
+        assert_eq!(u.message, "已是最新版本");
+        assert_eq!(u.checked_at.as_deref(), Some("08:00:00"));
+        assert!(!u.busy);
+
+        let v = parse_version("0.2.0+3").unwrap();
+        u.busy = true;
+        u.state = "checking";
+        assert!(u.complete(Ok(Some(v.clone())), "08:05:00".into()).is_ok());
+        assert_eq!(u.state, "ready");
+        assert_eq!(u.pending.as_ref(), Some(&v));
+        assert_eq!(u.message, "v0.2.0+3 已就绪");
+
+        u.busy = true;
+        u.state = "checking";
+        assert!(u.complete(Ok(None), "08:10:00".into()).is_ok());
+        assert_eq!(u.state, "ready");
+        assert_eq!(u.message, "v0.2.0+3 已就绪");
+
+        u.busy = true;
+        u.state = "checking";
+        let err = u
+            .complete(Err("timeout".into()), "08:15:00".into())
+            .unwrap_err();
+        assert_eq!(u.state, "error");
+        assert_eq!(u.message, "更新检查失败");
+        assert!(err.contains("timeout"));
+    }
 }

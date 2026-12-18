@@ -118,7 +118,7 @@ fn fixture() -> Value {
         "config":{"control":"auto","idle_minutes":10,"theme":"light","eco":true,"screen":true,"burst":true,"mcp":true,
                   "games":["starrail.exe"],"work":["blender.exe"],"protected":["backup.exe"]},
         "agents":4,"games":19,"cpu":21.4,"agent_cpu":17.0,"private_kb":4800,"uptime":4260,"eco_seconds":2580,"burst_seconds":180,"leases":1,
-        "update":"已是最新版本","previous":"0.1.0-rc.1+3"});
+        "update":"已是最新版本","update_state":"up_to_date","update_checked":"08:30:00","previous":"0.1.0-rc.1+3"});
     s["events"] = json!(events);
     s["agent_rows"] = json!(processes);
     s["power_stats"] = json!({
@@ -188,6 +188,8 @@ fn views_and_filters() {
     assert_eq!(app.get_version(), "v0.1.0+4");
     assert_eq!(app.get_previous(), "v0.1.0-rc.1+3");
     assert_eq!(app.get_pending(), "");
+    assert_eq!(app.get_update_state(), "up_to_date");
+    assert_eq!(app.get_update_checked(), "08:30:00");
     assert!(app.get_power_available());
     assert_eq!(app.get_power_total(), "52.2 W");
     assert_eq!(app.get_power_hint(), "CPU 34.2 · GPU 18.0");
@@ -197,11 +199,18 @@ fn views_and_filters() {
     assert!(app.get_power_eco_note().contains("21.5 W"));
     assert!(app.get_power_eco_note().contains("19.0 W"));
     s["pending"] = json!("0.1.1+5");
+    s["update_state"] = json!("ready");
     render(&app, &s, false, &mut samples);
     assert_eq!(app.get_pending(), "v0.1.1+5");
+    assert_eq!(app.get_update_state(), "ready");
+    app.set_page(3);
+    app.set_tab(1);
+    assert_eq!(paint(&win).width(), 1024);
     s.as_object_mut().unwrap().remove("pending");
+    s["update_state"] = json!("up_to_date");
     render(&app, &s, false, &mut samples);
     assert_eq!(app.get_pending(), "");
+    assert_eq!(app.get_update_state(), "up_to_date");
     for (w, h, light) in [(1024, 700, true), (1024, 700, false), (945, 670, true)] {
         win.set_size(PhysicalSize::new(w, h));
         app.set_light(light);

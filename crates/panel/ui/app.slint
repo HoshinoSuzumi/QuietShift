@@ -2,6 +2,7 @@ import { Ink, Txt, Sub, H2, Card, Btn, Jump, SectionTab, Nav, OptionRow, Field, 
 import { ListView, Palette } from "std-widgets.slint";
 import { RecentHistory, HistoryPage, LogRow } from "history.slint";
 import { PowerPage, PowerBucketRow } from "power.slint";
+import { UpdatePage } from "update.slint";
 export { LogRow } from "history.slint";
 export { PowerBucketRow } from "power.slint";
 
@@ -24,13 +25,13 @@ export component App inherits Window {
     in property <string> automatic; in property <string> changed; in property <string> summary;
     in property <string> boost-time; in property <string> grants; in property <string> listener;
     in property <string> runtime; in property <string> uptime;
-    in property <string> pending; in property <string> previous; in property <string> update; in property <bool> busy;
+    in property <string> pending; in property <string> previous; in property <string> update-state: "idle"; in property <string> update-checked; in property <bool> busy;
     in property <string> problem; in-out property <string> toast;
     in property <[LogRow]> activity; in property <[LogRow]> matches; in-out property <string> query;
     in property <[Group]> groups; in property <[Row]> rows; in property <[Rule]> rules; in-out property <string> filter;
     in property <string> force; in property <int> delay; in property <bool> eco; in property <bool> screen; in property <bool> boost;
     in property <bool> mcp; in property <bool> etw; in property <bool> startup; in property <bool> unattended; in property <bool> online;
-    in-out property <string> feed; in-out property <string> rule-type: "games"; in-out property <string> draft;
+    in-out property <string> rule-type: "games"; in-out property <string> draft;
     in-out property <string> selection; in-out property <string> selected-born;
     in-out property <bool> only-workers: false; in-out property <bool> compact: false; in-out property <bool> light: false; in-out property <int> tab: 0;
     in property <[float]> samples;
@@ -424,7 +425,7 @@ export component App inherits Window {
                     Line { y: parent.height - self.height; }
                     HorizontalLayout {
                         spacing: 27px; alignment: start;
-                        for item[index] in ["节能与行为", "组件更新", "Agent 接入", "关于"]: SectionTab {
+                        for item[index] in ["节能与行为", "检查更新", "Agent 接入", "关于"]: SectionTab {
                             label: item; selected: root.tab == index;
                             clicked => { root.tab = index; }
                         }
@@ -468,33 +469,19 @@ export component App inherits Window {
                         Rectangle { vertical-stretch: 1; }
                     }
                 }
-                if root.tab == 1: Card {
-                    VerticalLayout {
-                        padding: 21px; spacing: 13px;
-                        HorizontalLayout {
-                            height: 32px;
-                            H2 { text: "当前版本  " + root.version; }
-                            Rectangle { horizontal-stretch: 1; }
-                            Txt { text: root.update; color: root.pending == "" ? Ink.normal : Ink.accent; }
-                        }
-                        Line {}
-                        Txt { text: "更新源"; height: 20px; font-weight: 550; }
-                        Field { value <=> root.feed; hint: "HTTPS 地址或本地目录，留空关闭检查"; }
-                        Sub { text: "每 6 小时检查一次，仅下载有变化的组件并验证签名"; height: 21px; }
-                        HorizontalLayout {
-                            spacing: 10px; alignment: start;
-                            Btn { label: "保存地址"; clicked => { root.change("feed", root.feed); } }
-                            Btn { label: root.busy ? "检查中…" : "检查更新"; enabled: !root.busy && root.feed != "";
-                                clicked => { root.action("check", root.feed); } }
-                            if root.pending != "": Btn { label: "重启到 " + root.pending; primary: true; enabled: !root.busy; clicked => { root.action("apply",""); } }
-                            if root.previous != "": Btn { label: "切回 " + root.previous; enabled: !root.busy; clicked => { root.action("rollback",""); } }
-                        }
-                        OptionRow { label: "空闲时自动重启 QuietShift"; hint: "挂机且没有计算任务或加速申请时更新。电脑不会重启"; on: root.unattended;
-                            flipped => { root.change("auto_update", root.unattended ? "false" : "true"); } }
-                        Line {}
-                        Sub { text: "可更新运行核心、面板、Agent 规则和 MCP 桥接程序"; height: 21px; }
-                        Rectangle { vertical-stretch: 1; }
-                    }
+                if root.tab == 1: UpdatePage {
+                    vertical-stretch: 1;
+                    version: root.version;
+                    pending: root.pending;
+                    previous: root.previous;
+                    state: root.update-state;
+                    checked-at: root.update-checked;
+                    busy: root.busy;
+                    unattended: root.unattended;
+                    check => { root.action("check", ""); }
+                    apply => { root.action("apply", ""); }
+                    rollback => { root.action("rollback", ""); }
+                    toggle-auto => { root.change("auto_update", root.unattended ? "false" : "true"); }
                 }
                 if root.tab == 2: Card {
                     VerticalLayout {
@@ -529,7 +516,7 @@ export component App inherits Window {
                                 Sub { text: "Windows 本地进程与电源调度"; }
                             }
                             Rectangle { horizontal-stretch: 1; }
-                            Jump { y: 17px; label: "组件更新"; clicked => { root.tab = 1; } }
+                            Jump { y: 17px; label: "检查更新"; clicked => { root.tab = 1; } }
                         }
                         Rectangle { height: 4px; }
                         Line {}

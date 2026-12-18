@@ -512,10 +512,27 @@ fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
     let uptime = duration(n(&s["uptime"]));
     app.set_runtime(format!("已运行 {uptime}").into());
     app.set_uptime(uptime.into());
-    app.set_pending(version(&s["pending"]));
+    let pending = version(&s["pending"]);
+    let busy = on(&s["updating"]);
+    let update_msg = txt(&s["update"]);
+    let update_state = s["update_state"].as_str().unwrap_or_else(|| {
+        if busy {
+            "checking"
+        } else if !pending.is_empty() {
+            "ready"
+        } else if update_msg.contains("失败") {
+            "error"
+        } else if update_msg.contains("最新") {
+            "up_to_date"
+        } else {
+            "idle"
+        }
+    });
+    app.set_pending(pending);
     app.set_previous(version(&s["previous"]));
-    app.set_update(txt(&s["update"]));
-    app.set_busy(on(&s["updating"]));
+    app.set_update_state(update_state.into());
+    app.set_update_checked(txt(&s["update_checked"]));
+    app.set_busy(busy);
     app.set_problem(txt(&s["error"]));
     app.set_force(c["force"].as_str().unwrap_or("smart").into());
     app.set_delay(n(&c["idle_minutes"]) as i32);
@@ -528,9 +545,6 @@ fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
     app.set_unattended(on(&c["auto_update"]));
     if !cfg!(feature = "qa") || first {
         app.set_light(c["theme"] == "light");
-    }
-    if first {
-        app.set_feed(txt(&c["feed"]))
     }
     let events = s["events"]
         .as_array()
@@ -655,8 +669,7 @@ fn action(app: &App, tx: &Sender<Value>, s: &Value, key: &str, value: &str) -> R
             send(tx, k, Value::Array(v));
         }
         "check" => {
-            send(tx, "feed", json!(value.trim()));
-            let _ = tx.send(json!({"op":"check"}));
+            tx.send(json!({"op":"check"})).map_err(err)?;
         }
         "reset-power" => {
             tx.send(json!({"op":"reset_power"})).map_err(err)?;
@@ -780,7 +793,7 @@ fn start() -> Res<()> {
         let val = match k.as_str() {
             "force" if v == "smart" => Value::Null,
             "idle_minutes" => json!(v.parse::<u32>().unwrap_or(10)),
-            "feed" | "control" | "force" | "theme" => json!(v.as_str()),
+            "control" | "force" | "theme" => json!(v.as_str()),
             _ => json!(v == "true"),
         };
         send(&tx, &k, val);

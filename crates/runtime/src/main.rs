@@ -28,6 +28,22 @@ use std::{
 };
 use telemetry::Telemetry;
 use update::Updater;
+const BUILTIN_FEED: &str = "https://github.com/HoshinoSuzumi/QuietShift/releases/latest/download";
+fn discovered_feed() -> Option<String> {
+    if let Some(folder) = base().parent() {
+        let channel = folder.join("channel");
+        if channel.join("latest.json").is_file() {
+            return Some(channel.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(feed_url) = fs::read_to_string(base().join("default-feed.txt")) {
+        let trimmed = feed_url.trim();
+        if trimmed.starts_with("https://") && trimmed.len() <= 2000 {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
 enum Msg {
     Error(String),
     Focus,
@@ -92,19 +108,8 @@ impl Core {
             }
         } else {
             let mut cfg = Config::default();
-            if let Some(folder) = base().parent() {
-                let channel = folder.join("channel");
-                if channel.join("latest.json").is_file() {
-                    cfg.feed = channel.to_string_lossy().into_owned();
-                }
-            }
-            if cfg.feed.is_empty()
-                && let Ok(feed_url) = fs::read_to_string(base().join("default-feed.txt"))
-            {
-                let trimmed = feed_url.trim();
-                if trimmed.starts_with("https://") && trimmed.len() <= 2000 {
-                    cfg.feed = trimmed.to_owned();
-                }
+            if let Some(feed) = discovered_feed() {
+                cfg.feed = feed;
             }
             cfg
         };
@@ -149,6 +154,20 @@ impl Core {
         c.book.scan(&c.config)?;
         c.tick(false);
         Ok(c)
+    }
+    fn effective_feed(&self, manual: bool) -> String {
+        let configured = self.config.feed.trim();
+        if !configured.is_empty() {
+            return configured.to_owned();
+        }
+        if let Some(feed) = discovered_feed() {
+            return feed;
+        }
+        if manual {
+            BUILTIN_FEED.to_owned()
+        } else {
+            String::new()
+        }
     }
     fn fail(&mut self, e: String) {
         self.history.record("异常", "操作失败", &e);
@@ -327,12 +346,11 @@ impl Core {
             self.priority.managed.len(),
             self.telemetry.tray_line().as_deref(),
         );
-        if now >= self.update.next
-            && !self.config.feed.is_empty()
-            && !self.update.busy
-            && self.update.pending.is_none()
-        {
-            let _ = self.update.check(self.config.feed.clone(), self.tx.clone());
+        if now >= self.update.next && !self.update.busy && self.update.pending.is_none() {
+            let feed = self.effective_feed(false);
+            if !feed.is_empty() {
+                let _ = self.update.check(feed, self.tx.clone());
+            }
         }
         if self.config.auto_update
             && self.config.control != Control::Pause
@@ -357,7 +375,7 @@ impl Core {
     fn status(&self, panel: bool) -> Value {
         let rows = self.book.rows(&self.priority.managed, &self.plan);
         let agents: HashSet<_> = self.book.roots.values().map(|r| r.name.as_str()).collect();
-        let mut status = json!({"config":self.config,"pid":std::process::id(),"version":self.update.version,"previous":self.update.previous,"mode":self.policy.mode,"label":self.policy.mode.label(),"reason":self.policy.reason,"power":self.power.level,"power_stats":self.telemetry.snapshot(),"potential":self.policy.proposed,"online":self.awake,"cpu":self.book.cpu,"agent_cpu":self.book.agent_cpu,"agents":agents.len(),"agent_rows":rows,"tracked":self.book.entries.len(),"retained":self.book.graph.len(),"empty":self.book.graph.is_empty(),"games":self.book.lib.len(),"managed":self.priority.managed.len(),"planned":self.plan.len(),"leases":self.leases.len(),"error":self.error,"etw":self.live_events(),"private_kb":system::memory(),"update":self.update.message,"pending":self.update.pending,"updating":self.update.busy,"uptime":self.since.elapsed().as_secs(),"eco_seconds":self.counts[1]/1000,"burst_seconds":self.counts[2]/1000,"pause_seconds":self.pause.map(|(t,_)|t.saturating_duration_since(Instant::now()).as_secs())});
+        let mut status = json!({"config":self.config,"pid":std::process::id(),"version":self.update.version,"previous":self.update.previous,"mode":self.policy.mode,"label":self.policy.mode.label(),"reason":self.policy.reason,"power":self.power.level,"power_stats":self.telemetry.snapshot(),"potential":self.policy.proposed,"online":self.awake,"cpu":self.book.cpu,"agent_cpu":self.book.agent_cpu,"agents":agents.len(),"agent_rows":rows,"tracked":self.book.entries.len(),"retained":self.book.graph.len(),"empty":self.book.graph.is_empty(),"games":self.book.lib.len(),"managed":self.priority.managed.len(),"planned":self.plan.len(),"leases":self.leases.len(),"error":self.error,"etw":self.live_events(),"private_kb":system::memory(),"update":self.update.message,"update_state":self.update.state,"update_checked":self.update.checked_at,"pending":self.update.pending,"updating":self.update.busy,"uptime":self.since.elapsed().as_secs(),"eco_seconds":self.counts[1]/1000,"burst_seconds":self.counts[2]/1000,"pause_seconds":self.pause.map(|(t,_)|t.saturating_duration_since(Instant::now()).as_secs())});
         if panel {
             status["events"] = json!(self.history.entries());
         } else {
@@ -572,7 +590,7 @@ impl Core {
             }
             "check" => self
                 .update
-                .check(self.config.feed.clone(), self.tx.clone())?,
+                .check(self.effective_feed(true), self.tx.clone())?,
             "apply" | "rollback" => {
                 self.update.ready(op == "rollback")?;
                 self.exit = Some(if op == "apply" { 20 } else { 21 })
@@ -637,26 +655,12 @@ impl Core {
                 Ok(Msg::Rpc(p, q, reply)) => {
                     let _ = reply.send(self.request(p, q));
                 }
-                Ok(Msg::Download(res)) => {
-                    self.update.busy = false;
-                    let ok = res.is_ok();
-                    self.update.message = match res {
-                        Ok(Some(n)) => {
-                            let label = format!("v{n} 已就绪");
-                            self.update.pending = Some(n);
-                            label
-                        }
-                        Ok(None) => "已是最新版本".into(),
-                        Err(e) => {
-                            self.fail(format!("更新检查失败，{e}"));
-                            "更新检查失败".into()
-                        }
-                    };
-                    if ok {
-                        self.history
-                            .record("更新", "检查更新", &self.update.message)
-                    }
-                }
+                Ok(Msg::Download(res)) => match self.update.complete(res, system::time()) {
+                    Ok(()) => self
+                        .history
+                        .record("更新", "检查更新", &self.update.message),
+                    Err(e) => self.fail(e),
+                },
                 Ok(Msg::Locked(v)) => {
                     self.locked = v;
                     self.tick(true)
