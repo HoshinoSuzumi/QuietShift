@@ -1,4 +1,5 @@
 //! Stable, local-only interface shared by the launcher, panel and MCP adapter.
+mod tray;
 pub use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use std::{
     ptr::*,
     time::{Duration, Instant},
 };
+pub use tray::{TRAY_TIP_MAGIC, inherit_tray_pin, tray_class};
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},

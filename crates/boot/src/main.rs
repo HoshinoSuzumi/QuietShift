@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 //! The fixed launcher is intentionally small. Only a complete verified directory is bootable.
+mod tray;
 use qs_common::*;
 use serde_json::json;
 use std::{
@@ -15,13 +16,15 @@ fn verified(id: &Version) -> Res<()> {
     }
     Ok(())
 }
-fn launch(id: &Version) -> Res<Child> {
+fn launch(id: &Version, host_tray: bool) -> Res<Child> {
     verified(id)?;
     let id_text = id.to_string();
-    let mut child = Command::new(version_dir(id).join("runtime.exe"))
-        .arg("--hosted")
-        .spawn()
-        .map_err(err)?;
+    let mut cmd = Command::new(version_dir(id).join("runtime.exe"));
+    cmd.arg("--hosted");
+    if host_tray {
+        cmd.arg("--host-tray");
+    }
+    let mut child = cmd.spawn().map_err(err)?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(15) {
         if let Some(s) = child.try_wait().map_err(err)? {
@@ -66,6 +69,7 @@ fn run() -> Res<()> {
             return Ok(());
         }
     };
+    let host_tray = tray::HostTray::start();
     let mut v = Versions::load()?;
     let mut candidate: Option<(Version, bool)> = None;
     let mut retried = false;
@@ -73,7 +77,7 @@ fn run() -> Res<()> {
     loop {
         let old = v.active.clone();
         let (id, promotion) = candidate.take().unwrap_or_else(|| (old.clone(), false));
-        let mut child = match launch(&id) {
+        let mut child = match launch(&id, host_tray.is_some()) {
             Ok(child) => child,
             Err(e) => {
                 if id != old {

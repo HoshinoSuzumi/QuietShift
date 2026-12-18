@@ -7,12 +7,17 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{LibraryLoader::*, Registry::*, RemoteDesktop::*},
+    System::{DataExchange::*, LibraryLoader::*, Registry::*, RemoteDesktop::*},
     UI::{Accessibility::*, Input::*, Shell::*, WindowsAndMessaging::*},
 };
+const PIN_TIMER_ID: usize = 1;
 static EVENTS: OnceLock<SyncSender<Msg>> = OnceLock::new();
 static RECREATE: OnceLock<u32> = OnceLock::new();
 static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_host_tray(on: bool) {
+    HOST_TRAY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 // Request only the first device activity notification while idle. No key codes,
 // coordinates or raw input payloads are read or retained.
 pub fn wake_on_activity(arm: bool) {
@@ -72,9 +77,31 @@ pub fn set_status(
         if *status == text {
             return;
         }
-        *status = text;
+        *status = text.clone();
     }
     unsafe {
+        if HOST_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
+            let host = FindWindowW(wide(tray_class()).as_ptr(), null());
+            if !host.is_null() {
+                let tip = wide(&text);
+                let cds = COPYDATASTRUCT {
+                    dwData: TRAY_TIP_MAGIC,
+                    cbData: (tip.len() * 2) as u32,
+                    lpData: tip.as_ptr().cast_mut().cast(),
+                };
+                let mut result = 0usize;
+                let _ = SendMessageTimeoutW(
+                    host,
+                    WM_COPYDATA,
+                    0,
+                    &cds as *const _ as LPARAM,
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    250,
+                    &mut result,
+                );
+            }
+            return;
+        }
         let h = FindWindowW(wide(instance()).as_ptr(), null());
         if !h.is_null() {
             PostMessageW(h, WM_APP + 5, 0, 0);
@@ -134,7 +161,7 @@ pub fn autostart(on: bool) -> Res<()> {
         Ok(())
     }
 }
-fn icon(hwnd: HWND, cmd: u32) {
+fn icon(hwnd: HWND, cmd: u32) -> bool {
     unsafe {
         let mut n = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as _,
@@ -159,7 +186,7 @@ fn icon(hwnd: HWND, cmd: u32) {
         let len = tip.len().min(n.szTip.len().saturating_sub(1));
         n.szTip[..len].copy_from_slice(&tip[..len]);
         n.szTip[len] = 0;
-        Shell_NotifyIconW(cmd, &n);
+        Shell_NotifyIconW(cmd, &n) != 0
     }
 }
 unsafe extern "system" fn foreground(
@@ -226,7 +253,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 0
             }
             n if n == WM_APP + 5 => {
-                icon(h, NIM_MODIFY);
+                if !HOST_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = icon(h, NIM_MODIFY);
+                }
+                0
+            }
+            WM_TIMER if w == PIN_TIMER_ID => {
+                KillTimer(h, PIN_TIMER_ID);
+                if !HOST_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = inherit_tray_pin();
+                }
                 0
             }
             WM_INPUT => {
@@ -257,12 +293,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 0
             }
             WM_DESTROY => {
-                icon(h, NIM_DELETE);
+                KillTimer(h, PIN_TIMER_ID);
+                if !HOST_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = icon(h, NIM_DELETE);
+                }
                 PostQuitMessage(0);
                 0
             }
             _ if Some(&msg) == RECREATE.get() => {
-                icon(h, NIM_ADD);
+                if !HOST_TRAY.load(std::sync::atomic::Ordering::Relaxed)
+                    && icon(h, NIM_ADD)
+                    && !inherit_tray_pin()
+                {
+                    SetTimer(h, PIN_TIMER_ID, 350, None);
+                }
                 0
             }
             _ => DefWindowProcW(h, msg, w, l),
@@ -299,8 +343,12 @@ pub fn run(tx: SyncSender<Msg>) {
             post(Msg::Error(last()));
             return;
         }
-        let _ = RECREATE.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
-        icon(h, NIM_ADD);
+        if !HOST_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = RECREATE.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+            if icon(h, NIM_ADD) && !inherit_tray_pin() {
+                SetTimer(h, PIN_TIMER_ID, 350, None);
+            }
+        }
         post(Msg::Focus);
         WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
         let hook = SetWinEventHook(

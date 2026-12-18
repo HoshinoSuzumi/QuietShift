@@ -396,7 +396,7 @@ export component App inherits Window {
                 Sub {
                     height: 20px;
                     text: root.rule-type == "agents" ? "填写专用 Agent 程序，避免选择通用终端或解释器" :
-                        root.rule-type == "protected" ? "已保护 Mihomo、迅雷和关键系统进程" :
+                        root.rule-type == "protected" ? "已保护常见网络代理和关键系统进程" :
                         root.rule-type == "games" ? "自动识别 Steam、Epic 和 GOG 游戏，其他游戏可手动添加" : "工作应用在前台时，降低后台计算任务的优先级";
                 }
                 Card {

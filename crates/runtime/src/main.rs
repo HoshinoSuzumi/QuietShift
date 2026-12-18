@@ -713,6 +713,7 @@ fn run() -> Res<i32> {
         Priority::recover()?;
         return Ok(0);
     }
+    desktop::set_host_tray(args.iter().any(|a| a == "--host-tray"));
     let (tx, rx) = mpsc::sync_channel::<Msg>(2048);
     let (emitter, events) = mpsc::sync_channel(1024);
     let watch = qs_watch::subscribe(emitter).ok();
