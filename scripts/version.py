@@ -366,18 +366,26 @@ def resolve_release(
             ver = base.bump(bump, target_build, prerelease=prerelease)
         return _result(True, ver, bump, f"workflow_dispatch {bump} bump")
 
-    # 3. Skip signal from PR label or commit messages
+    # 3. Skip signal from PR label or HEAD commit (older skipped commits must not block newer changes)
+    if "release:skip" in normalized_labels:
+        base = last_tag_version or cargo_version
+        return _result(False, base, "skip", "release skipped via release:skip label")
+
+    if commits and _classify_commit(commits[0])[0] == "skip":
+        base = last_tag_version or cargo_version
+        return _result(
+            False, base, "skip", "release skipped via HEAD commit [skip release]"
+        )
+
     explicit_levels: list[str] = []
     conv_levels: list[str] = []
     for msg in commits:
         explicit, conv = _classify_commit(msg)
+        if explicit == "skip":
+            continue
         if explicit:
             explicit_levels.append(explicit)
         conv_levels.append(conv)
-
-    if "release:skip" in normalized_labels or "skip" in explicit_levels:
-        base = last_tag_version or cargo_version
-        return _result(False, base, "skip", "release skipped via label or [skip release]")
 
     # 4. Initial release (no prior tag)
     if last_tag_version is None:
@@ -563,6 +571,46 @@ def self_test() -> None:
         pr_labels=["release:skip"],
     )
     assert r_skip_label["should_release"] is False
+
+    # Newer non-skip commit after older [skip release] commit must still release cleanly
+    r_after_skip = resolve_release(
+        cargo_version=v4,
+        last_tag="v0.1.0",
+        last_tag_version=v4,
+        last_build=4,
+        commits=["fix: keep tray pinned", "docs: update README [skip release]"],
+        pr_labels=[],
+    )
+    assert (
+        r_after_skip["should_release"] is True
+        and r_after_skip["bump"] == "patch"
+        and r_after_skip["version"] == "0.1.1+5"
+    )
+
+    # Skipped commit must not inflate bump level of subsequent commits
+    r_after_skip_feat = resolve_release(
+        cargo_version=v4,
+        last_tag="v0.1.0",
+        last_tag_version=v4,
+        last_build=4,
+        commits=["fix: small tweak", "feat: draft ignored [skip release]"],
+        pr_labels=[],
+    )
+    assert (
+        r_after_skip_feat["should_release"] is True
+        and r_after_skip_feat["bump"] == "patch"
+    )
+
+    # HEAD [skip release] skips even when an earlier commit had changes
+    r_head_skip = resolve_release(
+        cargo_version=v4,
+        last_tag="v0.1.0",
+        last_tag_version=v4,
+        last_build=4,
+        commits=["docs: typo [skip release]", "fix: earlier"],
+        pr_labels=[],
+    )
+    assert r_head_skip["should_release"] is False and r_head_skip["bump"] == "skip"
 
     # 5. Manual Cargo.toml bump preserves version and enforces monotonic build
     r_manual = resolve_release(
