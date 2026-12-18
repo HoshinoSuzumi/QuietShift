@@ -1,0 +1,18 @@
+[package]
+name="qs-panel"
+version.workspace=true
+edition.workspace=true
+[[bin]]
+name="panel"
+path="src/main.rs"
+[features]
+qa=["dep:png"]
+[dependencies]
+png={version="0.18",optional=true}
+slint={version="=1.19.1", default-features=false, features=["std","backend-winit","renderer-software","compat-1-2","accessibility"]}
+qs-common.workspace=true
+serde_json.workspace=true
+windows-sys.workspace=true
+[build-dependencies]
+slint-build="=1.19.1"
+winresource="0.1"

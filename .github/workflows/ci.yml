@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Test SemVer helper
+        run: python scripts/version.py self-test
+
+      - name: Build release workspace
+        run: cargo build --release --workspace --locked -j 4
+
+      - name: Run workspace tests
+        run: cargo test --release --workspace --locked
+
+      - name: Run Clippy
+        run: cargo clippy --release --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Smoke test portable and Inno Setup packaging
+        shell: pwsh
+        run: |
+          $keyPath = Join-Path $env:RUNNER_TEMP "ci-smoke.key"
+          python scripts/package.py `
+            --output build/ci-smoke `
+            --key $keyPath `
+            --require-installer `
+            --default-feed "https://github.com/${{ github.repository }}/releases/latest/download"
+          $pub = (Get-Content build/ci-smoke/QuietShift/publisher.pub -Raw).Trim()
+          .\target\release\qs-publish.exe verify-feed --feed build/ci-smoke/channel --pubkey $pub
+
+      - name: Clean temporary smoke signing key
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "ci-smoke.key")

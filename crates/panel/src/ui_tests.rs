@@ -1,0 +1,367 @@
+//! Offscreen Slint regression checks. No desktop window, IPC or OS pointer input.
+use super::*;
+use slint::{
+    LogicalPosition, PhysicalSize, PlatformError, Rgb8Pixel, SharedPixelBuffer,
+    platform::{
+        self, Platform, WindowAdapter, WindowEvent,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    },
+};
+
+struct Offscreen(Rc<MinimalSoftwareWindow>);
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+fn screen() -> (Rc<MinimalSoftwareWindow>, App) {
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    platform::set_platform(Box::new(Offscreen(win.clone()))).unwrap();
+    let app = App::new().unwrap();
+    app.show().unwrap();
+    win.set_size(PhysicalSize::new(1024, 700));
+    (win, app)
+}
+fn paint(win: &MinimalSoftwareWindow) -> SharedPixelBuffer<Rgb8Pixel> {
+    platform::update_timers_and_animations();
+    win.request_redraw();
+    let size = win.size();
+    let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(size.width, size.height);
+    win.draw_if_needed(|r| {
+        r.render(buf.make_mut_slice(), size.width as usize);
+    });
+    buf
+}
+fn pointer(win: &MinimalSoftwareWindow, x: usize, y: usize) {
+    win.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(x as f32, y as f32),
+    });
+}
+#[test]
+fn stationary_hover() {
+    let (win, app) = screen();
+    let mut samples = [0.; 16];
+    let s = json!({"agent_rows":[{"pid":1,"root":1,"name":"codex.exe","agent":"Codex","cpu":1.2}],"config":{"control":"auto"}});
+    render(&app, &s, true, &mut samples);
+    let mut failed = vec![];
+    for (page, label, x, y) in [(0, "groups", 390, 452), (1, "rows", 430, 186)] {
+        pointer(&win, 0, 0);
+        app.set_page(page);
+        let sample = || paint(&win).as_slice()[1024 * y + x];
+        let plain = sample();
+        pointer(&win, x, y);
+        let hovered = sample();
+        assert_ne!(plain, hovered, "{label} pointer missed row");
+        render(&app, &s, false, &mut samples);
+        let refreshed = sample();
+        println!("{label} base={plain:?} hover={hovered:?} after refresh={refreshed:?}");
+        if refreshed != hovered {
+            failed.push(label);
+        }
+        let mut updated = s.clone();
+        updated["agent_rows"][0]["cpu"] = json!(7.5);
+        render(&app, &updated, false, &mut samples);
+        assert_eq!(sample(), hovered, "{label} lost hover after changing CPU");
+        assert_eq!(app.get_rows().row_data(0).unwrap().cpu, "7.5%");
+        let extra = json!({"pid":2,"root":2,"name":"node.exe","agent":"T3 Code","cpu":2.});
+        updated["agent_rows"].as_array_mut().unwrap().push(extra);
+        render(&app, &updated, false, &mut samples);
+        assert_eq!(sample(), hovered, "{label} lost hover after insertion");
+        render(&app, &s, false, &mut samples);
+        assert_eq!(sample(), hovered, "{label} lost hover after removal");
+        pointer(&win, 0, 0);
+        assert_eq!(sample(), plain, "{label} stuck hover");
+    }
+    assert!(failed.is_empty(), "hover lost after refresh: {failed:?}");
+}
+
+fn fixture() -> Value {
+    let events = [
+        ("08:30:30","电源","临时加速","允许处理器睿频"),
+        ("08:30:25","电源","开启挂机节能","停用睿频，保持在线"),
+        ("08:29:45","Agent","批准加速申请","有效期 120 秒"),
+        ("08:29:30","场景","离开挂机","已空闲 10 分钟"),
+        ("08:29:14","优先级","恢复正常","node.exe   PID 22712"),
+        ("08:29:14","场景","日常使用","正在使用桌面"),
+        ("08:28:55","优先级","调低一级","node.exe   PID 22712"),
+        ("08:28:55","场景","游戏优先","正在运行 starrail"),
+        ("08:28:41","优先级","恢复正常","rustc.exe   PID 30286"),
+        ("08:28:41","场景","日常使用","正在使用桌面"),
+        ("08:28:24","场景","专注工作","手动选择"),
+        ("08:28:06","电源","恢复原计划","使用原有电源设置"),
+        ("08:28:05","异常","操作失败","更新检查失败，无法连接到发布源。请检查本地目录是否可用，或确认更新地址和网络连接后重试。"),
+        ("08:27:56","系统","调度核心已启动","普通监听"),
+    ].map(|(time,kind,title,detail)|json!({"time":time,"kind":kind,"title":title,"detail":detail}));
+    let mut processes = vec![];
+    for (group, name, workers, load) in [
+        ("Antigravity", "antigravity.exe", 1, 1.8),
+        ("Claude Code", "claude.exe", 1, 3.8),
+        ("Codex", "codex.exe", 2, 11.2),
+        ("T3 Code", "t3 code (beta).exe", 1, 0.2),
+    ] {
+        let root = 2516 + processes.len() * 117;
+        for i in 0..5 {
+            let eligible = i > 0 && i <= workers;
+            let name = if i == 0 {
+                name
+            } else if eligible {
+                "node.exe"
+            } else {
+                "conhost.exe"
+            };
+            processes.push(json!({"pid":root+i,"born":1,"root":root,"name":name,"agent":group,
+                "parent":if i==0 {1482} else {root},"role":if i==0 {"控制器"} else if eligible {"计算任务"} else {"辅助进程"},
+                "eligible":eligible,"depth":i32::from(i>0),"cpu":if i==1 {load} else {0.0},"mb":if i==0 {186} else {37}}));
+        }
+    }
+    let mut s = json!({"version":"0.1.0+4","mode":"away","label":"离开挂机","reason":"已空闲 10 分钟，Agent 正在计算","power":"Burst",
+        "config":{"control":"auto","idle_minutes":10,"theme":"light","eco":true,"screen":true,"burst":true,"mcp":true,
+                  "games":["starrail.exe"],"work":["blender.exe"],"protected":["backup.exe"]},
+        "agents":4,"games":19,"cpu":21.4,"agent_cpu":17.0,"private_kb":4800,"uptime":4260,"eco_seconds":2580,"burst_seconds":180,"leases":1,
+        "update":"已是最新版本","previous":"0.1.0-rc.1+3"});
+    s["events"] = json!(events);
+    s["agent_rows"] = json!(processes);
+    s
+}
+
+#[cfg(feature = "qa")]
+fn snapshot(win: &MinimalSoftwareWindow, name: &str) {
+    let Some(dir) = std::env::var_os("QS_UI_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = paint(win);
+    let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+    let mut enc = png::Encoder::new(
+        std::fs::File::create(path).unwrap(),
+        data.width(),
+        data.height(),
+    );
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .unwrap()
+        .write_image_data(data.as_bytes())
+        .unwrap();
+}
+
+#[test]
+fn views_and_filters() {
+    let (win, app) = screen();
+    let mut s = fixture();
+    let mut samples = [
+        0.06, 0.08, 0.1, 0.18, 0.21, 0.23, 0.26, 0.09, 0.06, 0.1, 0.15, 0.24, 0.32, 0.42, 0.28,
+        0.19,
+    ];
+    render(&app, &s, true, &mut samples);
+    assert_eq!(app.get_version(), "v0.1.0+4");
+    assert_eq!(app.get_previous(), "v0.1.0-rc.1+3");
+    assert_eq!(app.get_pending(), "");
+    s["pending"] = json!("0.1.1+5");
+    render(&app, &s, false, &mut samples);
+    assert_eq!(app.get_pending(), "v0.1.1+5");
+    s.as_object_mut().unwrap().remove("pending");
+    render(&app, &s, false, &mut samples);
+    assert_eq!(app.get_pending(), "");
+    for (w, h, light) in [(1024, 700, true), (1024, 700, false), (945, 670, true)] {
+        win.set_size(PhysicalSize::new(w, h));
+        app.set_light(light);
+        for (page, tab, _label) in [
+            (0, 0, "overview"),
+            (1, 0, "process"),
+            (2, 0, "rules"),
+            (3, 0, "settings"),
+            (3, 1, "update"),
+            (3, 2, "mcp"),
+            (3, 3, "about"),
+            (5, 0, "history"),
+        ] {
+            app.set_page(page);
+            app.set_tab(tab);
+            let image = paint(&win);
+            assert_eq!(image.width(), w);
+            #[cfg(feature = "qa")]
+            snapshot(
+                &win,
+                &format!("{}-{w}-{_label}", if light { "light" } else { "dark" }),
+            );
+        }
+    }
+    app.set_query("22712".into());
+    filter_activity(&app);
+    assert_eq!(app.get_matches().row_count(), 2);
+    app.set_query("RuStC".into());
+    filter_activity(&app);
+    assert_eq!(app.get_matches().row_count(), 1);
+    app.set_query("不存在".into());
+    filter_activity(&app);
+    assert_eq!(app.get_matches().row_count(), 0);
+    app.set_query("".into());
+    app.set_filter("Codex".into());
+    update_list(&app, &s);
+    assert_eq!(app.get_rows().row_count(), 5);
+    app.set_only_workers(true);
+    update_list(&app, &s);
+    assert_eq!(app.get_rows().row_count(), 2);
+    app.set_only_workers(false);
+    app.set_filter("".into());
+    app.set_selection("2516".into());
+    app.set_selected_born("1".into());
+    render(&app, &s, false, &mut samples);
+    assert_eq!(app.get_selection(), "2516");
+    s["agent_rows"][0]["born"] = json!(2);
+    render(&app, &s, false, &mut samples);
+    assert!(
+        app.get_selection().is_empty(),
+        "PID reused by a different process"
+    );
+}
+fn click(win: &MinimalSoftwareWindow, x: usize, y: usize) {
+    pointer(win, x, y);
+    let button = platform::PointerEventButton::Left;
+    let position = LogicalPosition::new(x as f32, y as f32);
+    win.dispatch_event(WindowEvent::PointerPressed { position, button });
+    win.dispatch_event(WindowEvent::PointerReleased { position, button });
+    paint(win);
+}
+
+#[test]
+fn navigation_and_live_history() {
+    let (win, app) = screen();
+    let mut samples = [0.; 16];
+    let mut s = fixture();
+    render(&app, &s, true, &mut samples);
+    paint(&win);
+
+    // Check both the overview and full table. New entries must not reset hover.
+    for (page, x, y) in [(0, 743, 445), (5, 319, 197)] {
+        assert_eq!(app.get_page(), page);
+        pointer(&win, 0, 0);
+        let sample = || paint(&win).as_slice()[y * 1024 + x];
+        let normal = sample();
+        pointer(&win, x, y);
+        let hover = sample();
+        assert_ne!(hover, normal, "history hitbox on page {page}");
+        if page == 0 {
+            let frame = paint(&win);
+            let height = (420..480)
+                .filter(|row| frame.as_slice()[row * 1024 + x] == hover)
+                .count();
+            assert_eq!(height, 34, "overview history row height");
+        }
+        let events = s["events"].as_array_mut().unwrap();
+        events.insert(0,json!({"time":"08:31:25","kind":"电源","title":"恢复原计划","detail":"使用原有电源设置"}));
+        render(&app, &s, false, &mut samples);
+        assert_eq!(sample(), hover, "history lost hover on page {page}");
+        if page == 0 {
+            click(&win, 960, 392);
+        }
+    }
+    app.set_query("22712".into());
+    filter_activity(&app);
+    paint(&win);
+    click(&win, 966, 106);
+    assert!(app.get_query().is_empty());
+    filter_activity(&app);
+    let before = paint(&win);
+    win.dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(510., 250.),
+        delta_x: 0.,
+        delta_y: -380.,
+    });
+    pointer(&win, 0, 0);
+    let scrolled = paint(&win);
+    let timestamps = |img: &SharedPixelBuffer<Rgb8Pixel>| {
+        (184..615)
+            .flat_map(|y| {
+                img.as_slice()[1024 * y + 235..1024 * y + 300]
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_ne!(
+        timestamps(&before),
+        timestamps(&scrolled),
+        "history scroll did not move"
+    );
+    render(&app, &s, false, &mut samples);
+    assert_eq!(
+        timestamps(&paint(&win)),
+        timestamps(&scrolled),
+        "refresh lost scroll position"
+    );
+    #[cfg(feature = "qa")]
+    snapshot(&win, "history-wrapped");
+    click(&win, 257, 107);
+    assert_eq!(app.get_page(), 0);
+    click(&win, 600, 392);
+    assert_eq!(app.get_page(), 1);
+    click(&win, 76, 254);
+    assert_eq!(app.get_page(), 3);
+    click(&win, 510, 91);
+    assert_eq!(app.get_tab(), 3);
+    click(&win, 946, 184);
+    assert_eq!(app.get_tab(), 1);
+}
+#[test]
+fn scaled_scrolled_process_list() {
+    let (win, app) = screen();
+    let mut samples = [0.; 16];
+    let mut s = fixture();
+    s["agent_rows"] = Value::Array(
+        (0..600)
+            .map(|id| {
+                json!({
+                    "pid": 1000 + id, "root": 1000, "name": "node.exe", "agent":"Codex",
+                    "cpu":0.0, "eligible":true, "depth":1, "parent":1000, "born":id+1
+                })
+            })
+            .collect(),
+    );
+    render(&app, &s, true, &mut samples);
+    for scale_factor in [1.25, 1.5] {
+        app.set_page(0);
+        win.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        win.set_size(PhysicalSize::new(
+            (1024. * scale_factor) as u32,
+            (700. * scale_factor) as u32,
+        ));
+        app.set_page(1);
+        pointer(&win, 0, 0);
+        paint(&win);
+        win.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(425., 350.),
+            delta_x: 0.,
+            delta_y: -4500.,
+        });
+        pointer(&win, 0, 0);
+        let sample = || {
+            let frame = paint(&win);
+            let x = (425. * scale_factor) as usize;
+            let y = (370. * scale_factor) as usize;
+            frame.as_slice()[frame.width() as usize * y + x]
+        };
+        let plain = sample();
+        pointer(&win, 425, 370);
+        let hover = sample();
+        assert_ne!(plain, hover, "hover at scale {scale_factor}");
+        for frame in 1..=12 {
+            for worker in s["agent_rows"].as_array_mut().unwrap() {
+                worker["cpu"] = json!(f64::from(frame) / 10.);
+            }
+            render(&app, &s, false, &mut samples);
+            assert_eq!(
+                sample(),
+                hover,
+                "lost highlight after scroll at scale {scale_factor}"
+            );
+        }
+        click(&win, 425, 370);
+        assert!(
+            app.get_selection().parse::<i32>().unwrap() > 1010,
+            "list scrolled back to the top"
+        );
+        app.set_selection("".into());
+    }
+}

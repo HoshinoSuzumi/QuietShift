@@ -1,0 +1,17 @@
+/target/
+**/target-*/
+/dist/
+/build/
+*.log
+*.pdb
+*.key
+*.pem
+*.zip
+/lab/*.exe
+*.private
+*.tmp
+*.pyc
+__pycache__/
+/private/
+/lab/**/*.exe
+/lab/**/*.rlib

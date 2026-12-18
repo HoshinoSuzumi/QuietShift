@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump level (leave empty for automatic detection)"
+        type: choice
+        options:
+          - ""
+          - patch
+          - minor
+          - major
+        default: ""
+      version:
+        description: "Explicit SemVer override (e.g. 0.2.0 or 0.2.0-rc.1+8)"
+        type: string
+        default: ""
+      prerelease:
+        description: "Optional prerelease identifier (e.g. rc or beta.1)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Build and package without tagging or creating a GitHub Release"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve next SemVer release version
+        id: resolve
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          DISPATCH_BUMP: ${{ inputs.bump || '' }}
+          DISPATCH_VERSION: ${{ inputs.version || '' }}
+          PRERELEASE: ${{ inputs.prerelease || '' }}
+        run: |
+          $labelsJson = "[]"
+          try {
+            $raw = gh api "repos/$env:GITHUB_REPO/commits/$env:HEAD_SHA/pulls" --jq '[.[0].labels[]?.name]' 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($raw)) {
+              $labelsJson = $raw.Trim()
+            }
+          } catch {
+            $labelsJson = "[]"
+          }
+          python scripts/version.py resolve `
+            --pr-labels-json $labelsJson `
+            --dispatch-bump $env:DISPATCH_BUMP `
+            --dispatch-version $env:DISPATCH_VERSION `
+            --prerelease $env:PRERELEASE `
+            --build-number $env:BUILD_NUMBER `
+            --github-output $env:GITHUB_OUTPUT
+
+      - name: Setup Rust toolchain
+        if: steps.resolve.outputs.should_release == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        if: steps.resolve.outputs.should_release == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Sync workspace SemVer to Cargo manifests
+        if: steps.resolve.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          cargo fetch --locked
+          python scripts/version.py set-cargo "${{ steps.resolve.outputs.version }}"
+          cargo update --workspace --offline
+
+      - name: Check formatting and run tests
+        if: steps.resolve.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          python scripts/version.py self-test
+          cargo build --release --workspace --locked -j 4
+          cargo test --release --workspace --locked
+          cargo clippy --release --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Prepare signing key
+        if: steps.resolve.outputs.should_release == 'true'
+        shell: pwsh
+        env:
+          QS_PUBLISHER_KEY: ${{ secrets.QS_PUBLISHER_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          $keyPath = Join-Path $env:RUNNER_TEMP "qs-publisher.key"
+          if ([string]::IsNullOrWhiteSpace($env:QS_PUBLISHER_KEY)) {
+            if ($env:DRY_RUN -eq "true") {
+              .\target\release\qs-publish.exe keygen --out $keyPath | Out-Null
+            } else {
+              throw "Missing repository secret QS_PUBLISHER_KEY (contents of private/publisher.key)."
+            }
+          } else {
+            $raw = $env:QS_PUBLISHER_KEY.Trim()
+            if ($raw.StartsWith("{")) {
+              [System.IO.File]::WriteAllText($keyPath, $raw, [System.Text.UTF8Encoding]::new($false))
+            } else {
+              $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($raw))
+              [System.IO.File]::WriteAllText($keyPath, $decoded, [System.Text.UTF8Encoding]::new($false))
+            }
+          }
+
+      - name: Package installer, portable zip, and hot-update modules
+        if: steps.resolve.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $keyPath = Join-Path $env:RUNNER_TEMP "qs-publisher.key"
+          python scripts/notices.py
+          python scripts/package.py `
+            --output dist `
+            --key $keyPath `
+            --version "${{ steps.resolve.outputs.version }}" `
+            --default-feed "https://github.com/${{ github.repository }}/releases/latest/download" `
+            --require-installer
+          $pub = (Get-Content dist\QuietShift\publisher.pub -Raw).Trim()
+          .\target\release\qs-publish.exe verify-feed --feed dist\channel --pubkey $pub
+
+      - name: Remove temporary signing key
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "qs-publisher.key")
+
+      - name: Upload dry-run artifacts
+        if: steps.resolve.outputs.should_release == 'true' && inputs.dry_run == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: quietshift-${{ steps.resolve.outputs.artifact_version }}
+          path: dist/release-assets/
+          retention-days: 7
+
+      - name: Create Git tag and publish GitHub Release
+        if: steps.resolve.outputs.should_release == 'true' && inputs.dry_run != true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.resolve.outputs.tag }}"
+          $ver = "${{ steps.resolve.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rev-parse -q --verify "refs/tags/$tag" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Git tag $tag already exists."
+          }
+          git tag -a $tag -m "QuietShift $ver"
+          git push origin $tag
+
+          $assets = Get-ChildItem -File dist\release-assets | Where-Object { $_.Name -ne "release-notes.md" } | Select-Object -ExpandProperty FullName
+          $preArgs = @()
+          if ("${{ steps.resolve.outputs.prerelease }}" -eq "true") {
+            $preArgs = @("--prerelease")
+          }
+          gh release create $tag @assets --draft @preArgs --title "QuietShift $ver" --notes-file dist\release-assets\release-notes.md
+          gh release edit $tag --draft=false

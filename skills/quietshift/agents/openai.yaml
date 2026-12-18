@@ -1,0 +1,4 @@
+interface:
+  display_name: "QuietShift"
+  short_description: "Check the local scheduler and request a short CPU lease"
+  default_prompt: "Use $quietshift to plan this CPU-intensive build around foreground work."

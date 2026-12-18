@@ -1,0 +1,20 @@
+[package]
+name = "qs-feed"
+version.workspace = true
+edition.workspace = true
+description = "Signed release feed verifier, incremental stager, and offline publisher CLI for QuietShift"
+
+[dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast", "zeroize"] }
+getrandom = "0.3"
+hex = "0.4"
+semver.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+zeroize = "1.8"
+
+[[bin]]
+name = "qs-publish"
+path = "src/bin/qs-publish.rs"

@@ -1,0 +1,91 @@
+import { ListView } from "std-widgets.slint";
+import { Ink, Txt, Sub, Card, Line, Jump, Field } from "widgets.slint";
+
+export struct LogRow {
+    time: string,
+    kind: string,
+    title: string,
+    detail: string,
+}
+
+// Shared fixed positions keep headings and rows aligned when the scrollbar appears.
+component HistoryColumns inherits Rectangle {
+    in property <LogRow> entry;
+    in property <bool> heading;
+    height: heading ? 34px : max(44px, description.preferred-height + 20px);
+    background: !heading && hit.has-hover ? Ink.hover : transparent;
+    accessible-role: text;
+    accessible-label: entry.time + " " + entry.kind + " " + entry.title + " " + entry.detail;
+    Sub {
+        x: 10px; width: 90px; text: root.entry.time;
+        font-family: root.heading ? "Microsoft YaHei UI" : "Consolas";
+        font-size: root.heading ? 12px : 13px;
+    }
+    Txt {
+        x: 110px; width: 74px; text: root.entry.kind;
+        font-size: 12px;
+        color: root.heading ? Ink.dim :
+            root.entry.kind == "异常" ? Ink.warn :
+            root.entry.kind == "电源" ? Ink.success :
+            root.entry.kind == "优先级" ? Ink.amber : Ink.normal;
+    }
+    Txt {
+        x: 194px; width: 134px; text: root.entry.title;
+        font-size: root.heading ? 12px : 13px;
+        color: root.heading ? Ink.dim : Ink.bright;
+        font-weight: root.heading ? 400 : 550;
+    }
+    description := Text {
+        x: 338px; width: parent.width - self.x - 12px;
+        font-size: root.heading ? 12px : 13px;
+        text: root.entry.detail;
+        color: root.heading ? Ink.dim : Ink.normal;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        horizontal-alignment: left;
+    }
+    Line { y: parent.height - self.height; background: root.heading ? Ink.border : Ink.border.transparentize(45%); }
+    hit := TouchArea { enabled: !root.heading; }
+}
+
+export component RecentHistory inherits Rectangle {
+    in property <[LogRow]> entries;
+    if root.entries.length == 0: Sub { text: "暂无记录"; horizontal-alignment: center; }
+    if root.entries.length > 0: ListView {
+        for entry in root.entries: Rectangle {
+            height: 34px;
+            background: hover.has-hover ? Ink.hover : transparent;
+            Sub { x: 4px; width: 70px; text: entry.time; font-family: "Consolas"; font-size: 13px; }
+            Txt { x: 81px; width: parent.width - self.x - 5px;
+                text: entry.kind == "优先级" ? entry.title + "   " + entry.detail : entry.title;
+                color: entry.kind == "异常" ? Ink.warn : Ink.normal;
+            }
+            hover := TouchArea {}
+        }
+    }
+}
+
+export component HistoryPage inherits Card {
+    in property <[LogRow]> entries;
+    in-out property <string> query;
+    callback back();
+    VerticalLayout {
+        padding-left: 18px; padding-right: 18px; padding-top: 15px; padding-bottom: 12px;
+        spacing: 3px;
+        HorizontalLayout {
+            height: 46px; spacing: 13px; padding-top: 5px; padding-bottom: 6px;
+            Jump { y: 6px; label: "返回概览"; back: true; clicked => { root.back(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Sub { text: (root.query == "" ? "本次运行 " : "找到 ") + root.entries.length + " 条"; }
+            Field { clearable: true; width: 238px; value <=> root.query; hint: "搜索事件、进程名或 PID"; }
+        }
+        HistoryColumns { heading: true; entry: {time:"时间", kind:"类型", title:"事件", detail:"详情"}; }
+        if root.entries.length == 0: Sub {
+            text: root.query == "" ? "暂无调度记录" : "没有匹配的记录";
+            horizontal-alignment: center;
+        }
+        if root.entries.length > 0: ListView {
+            for event in root.entries: HistoryColumns { entry: event; }
+        }
+    }
+}

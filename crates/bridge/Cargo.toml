@@ -1,0 +1,12 @@
+[package]
+name = "qs-bridge"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bridge"
+path = "src/main.rs"
+
+[dependencies]
+qs-common.workspace = true
+serde_json.workspace = true

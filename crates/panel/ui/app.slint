@@ -1,0 +1,483 @@
+import { Ink, Txt, Sub, H2, Card, Btn, Jump, SectionTab, Nav, OptionRow, Field, Metric, InfoRow, Line } from "widgets.slint";
+import { ListView, Palette } from "std-widgets.slint";
+import { RecentHistory, HistoryPage, LogRow } from "history.slint";
+export { LogRow } from "history.slint";
+
+export struct Group { label: string, count: string, cpu: string, workers: string }
+export struct Row {
+    name: string, group: string, pid: string, born: string, cpu: string, mem: string, role: string,
+    status: string, marked: bool, depth: int, parent: string, can-adjust: bool
+}
+export struct Rule { category: string, entry: string, kind: string }
+
+export component App inherits Window {
+    title: "QuietShift"; icon: @image-url("../../../lab/design/logo.svg");
+    min-width: 945px; min-height: 670px; preferred-width: 1024px; preferred-height: 700px;
+    background: Ink.canvas; default-font-family: "Microsoft YaHei UI"; default-font-size: 13px;
+    in-out property <int> page: 0; in-out property <string> control: "observe";
+    in property <string> power; in property <string> label; in property <string> reason;
+    in property <string> strategy; in property <string> ram;
+    in property <string> version; in property <string> agent-count; in property <string> total;
+    in property <string> agent-cpu; in property <string> cpu; in property <string> games;
+    in property <string> automatic; in property <string> changed; in property <string> summary;
+    in property <string> boost-time; in property <string> grants; in property <string> listener;
+    in property <string> runtime; in property <string> uptime;
+    in property <string> pending; in property <string> previous; in property <string> update; in property <bool> busy;
+    in property <string> problem; in-out property <string> toast;
+    in property <[LogRow]> activity; in property <[LogRow]> matches; in-out property <string> query;
+    in property <[Group]> groups; in property <[Row]> rows; in property <[Rule]> rules; in-out property <string> filter;
+    in property <string> force; in property <int> delay; in property <bool> eco; in property <bool> screen; in property <bool> boost;
+    in property <bool> mcp; in property <bool> etw; in property <bool> startup; in property <bool> unattended; in property <bool> online;
+    in-out property <string> feed; in-out property <string> rule-type: "games"; in-out property <string> draft;
+    in-out property <string> selection; in-out property <string> selected-born;
+    in-out property <bool> only-workers: false; in-out property <bool> compact: false; in-out property <bool> light: false; in-out property <int> tab: 0;
+    in property <[float]> samples;
+    function sync-theme() {
+        Ink.light = root.light;
+        Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark;
+    }
+    init => { root.sync-theme(); }
+    changed light => { root.sync-theme(); }
+    callback receive();
+    callback filter-changed();
+    callback query-changed();
+    changed filter => { root.filter-changed(); }
+    changed only-workers => { root.filter-changed(); }
+    changed compact => { root.filter-changed(); }
+    changed query => { root.query-changed(); }
+    callback action(string, string);
+    callback change(string, string);
+    property <color> tint: power == "Burst" ? Ink.amber : power == "Eco" ? Ink.success : Ink.bright;
+    HorizontalLayout {
+        Rectangle {
+            width: 183px; background: Ink.rail;
+            Rectangle { width: 1px; x: parent.width - 1px; height: parent.height; background: Ink.border; }
+            VerticalLayout {
+                padding-left: 14px; padding-right: 14px; padding-top: 22px; padding-bottom: 18px; spacing: 6px;
+                HorizontalLayout {
+                    height: 37px; padding-left: 6px; spacing: 9px;
+                    Image { source: @image-url("../../../lab/design/logo.svg"); width: 32px; }
+                    Txt { text: "QuietShift"; font-size: 19px; font-weight: 700; font-family: "Segoe UI"; }
+                }
+                Rectangle { height: 19px; }
+                Nav { label: "运行概览"; icon: @image-url("../../../lab/design/nav-overview.svg"); current: root.page == 0 || root.page == 5; clicked => { root.page = 0; } }
+                Nav { label: "Agent 进程"; icon: @image-url("../../../lab/design/nav-processes.svg"); current: root.page == 1; clicked => { root.page = 1; } }
+                Nav { label: "调度规则"; icon: @image-url("../../../lab/design/nav-rules.svg"); current: root.page == 2; clicked => { root.page = 2; } }
+                Nav { label: "设置与更新"; icon: @image-url("../../../lab/design/nav-settings.svg"); current: root.page == 3; clicked => { root.page = 3; } }
+                Rectangle { vertical-stretch: 1; }
+                if root.pending != "": HorizontalLayout {
+                    padding-left: 7px; alignment: start;
+                    Jump { label: root.pending + " 已就绪"; limit: 148px; clicked => { root.page = 3; root.tab = 1; } }
+                }
+                Line {}
+                VerticalLayout {
+                    height: 58px; padding-top: 10px; padding-left: 9px; spacing: 3px;
+                    Txt { text: root.online ? "核心在线" : "正在连接"; color: root.online ? Ink.success : Ink.dim; font-size: 13px; font-weight: 600; }
+                    Sub { text: root.online ? "内存   " + root.ram : ""; }
+                }
+            }
+        }
+        VerticalLayout {
+            padding-left: 24px; padding-right: 24px; padding-bottom: 21px; spacing: 15px;
+            HorizontalLayout {
+                height: 60px; padding-top: 18px; spacing: 12px;
+                Txt {
+                    font-size: 21px; font-weight: 700;
+                    text: root.page == 0 ? "运行概览" : root.page == 1 ? "Agent 进程" : root.page == 2 ? "调度规则" : root.page == 5 ? "调度记录" : "设置与更新";
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    height: 39px; width: 236px; border-radius: 8px; background: Ink.switch-track;
+                    HorizontalLayout {
+                        padding: 3px; spacing: 1px;
+                        Btn { label: "智能调度"; width: 86px; segment: true; selected: root.control == "auto"; clicked => { root.change("control","auto"); } }
+                        Btn { label: "仅观察"; width: 77px; segment: true; selected: root.control == "observe"; clicked => { root.change("control","observe"); } }
+                        Btn { label: "暂停"; width: 65px; segment: true; selected: root.control == "pause"; clicked => { root.change("control","pause"); } }
+                    }
+                }
+            }
+            if root.problem != "": Rectangle {
+                background: Ink.warn-bg; border-radius: 6px; height: 38px;
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 5px; spacing: 8px;
+                    Image { width: 16px; source: @image-url("../../../lab/design/alert.svg"); colorize: Ink.warn; }
+                    Txt { color: Ink.warn; text: root.problem; horizontal-stretch: 1; min-width: 0px; }
+                    Btn { label: "关闭"; flat: true; clicked => { root.action("dismiss",""); } }
+                }
+            }
+            if root.page == 0: VerticalLayout {
+                spacing: 14px;
+                Card {
+                    height: 156px;
+                    VerticalLayout {
+                        padding-left: 20px; padding-right: 20px; padding-top: 16px; padding-bottom: 15px; spacing: 11px;
+                        HorizontalLayout {
+                            spacing: 16px;
+                            VerticalLayout {
+                                spacing: 3px; horizontal-stretch: 1;
+                                Txt { text: root.label; font-size: 24px; font-weight: 650; }
+                                Txt { text: root.reason; color: Ink.normal; }
+                            }
+                            VerticalLayout {
+                                spacing: 4px; alignment: center;
+                                Sub { text: "电源计划"; horizontal-alignment: right; }
+                                Txt { text: root.strategy; font-weight: 600; color: root.tint; font-size: 15px; horizontal-alignment: right; }
+                            }
+                        }
+                        Line {}
+                        HorizontalLayout {
+                            height: 33px; spacing: 5px;
+                            Sub { text: "场景"; width: 43px; }
+                            for item in [{key:"smart",label:"智能识别"},{key:"away",label:"挂机"},{key:"daily",label:"日常"},{key:"work",label:"工作"},{key:"game",label:"游戏"}]: Btn {
+                                flat: true; selected: root.force == item.key; label: item.label;
+                                clicked => { root.change("force", item.key); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Btn {
+                                label: root.control == "observe" ? "开启智能调度" : root.control == "pause" ? "恢复调度" : "暂停 15 分钟";
+                                primary: root.control != "auto";
+                                clicked => {
+                                    if (root.control == "auto") { root.action("pause15", ""); }
+                                    else { root.change("control", "auto"); }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    height: 100px;
+                    HorizontalLayout {
+                        Metric { label: "Agent 应用"; value: root.agent-count; hint: root.total; }
+                        Rectangle { width: 1px; height: 64px; y: 18px; background: Ink.border; }
+                        Metric {
+                            label: "Agent CPU"; value: root.agent-cpu; hint: "系统 CPU   " + root.cpu; accent: Ink.bright;
+                            Rectangle {
+                                x: parent.width - self.width - 18px; width: 77px; height: 36px;
+                                HorizontalLayout {
+                                    spacing: 2px;
+                                    for sample in root.samples: Rectangle {
+                                        background: Ink.graph;
+                                        height: sample > 0 ? max(1px, parent.height * sample) : 0px;
+                                        y: parent.height - self.height;
+                                    }
+                                }
+                                Line { y: parent.height - 1px; }
+                            }
+                        }
+                        Rectangle { width: 1px; height: 64px; y: 18px; background: Ink.border; }
+                        Metric { label: root.control == "observe" ? "预计调整" : "已调整进程"; value: root.changed; hint: root.summary; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    Card {
+                        horizontal-stretch: 6;
+                        VerticalLayout {
+                            padding: 16px; spacing: 8px;
+                            HorizontalLayout {
+                                height: 32px;
+                                H2 { text: "Agent 负载"; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Jump { label: "查看进程"; clicked => { root.page = 1; } }
+                            }
+                            Line {}
+                            if root.groups.length == 0: Sub { text: "暂无 Agent"; horizontal-alignment: center; }
+                            if root.groups.length > 0: ListView {
+                                for g in root.groups: Rectangle {
+                                    height: 42px; border-radius: 4px; background: open.has-hover ? Ink.hover : transparent;
+                                    HorizontalLayout {
+                                        padding-left: 5px; padding-right: 6px; spacing: 5px;
+                                        Txt { text: g.label; font-weight: 550; horizontal-stretch: 1; min-width: 0px; }
+                                        Sub { text: g.count; width: 58px; }
+                                        Sub { text: g.workers; width: 55px; }
+                                        Txt { text: g.cpu; color: Ink.bright; width: 56px; horizontal-alignment: right; }
+                                    }
+                                    open := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.filter = g.label; root.only-workers = false; root.compact = false; root.page = 1; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        horizontal-stretch: 5;
+                        VerticalLayout {
+                            padding: 16px; spacing: 8px;
+                            HorizontalLayout {
+                                height: 32px;
+                                H2 { text: "调度记录"; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Jump { label: "全部"; clicked => { root.query = ""; root.page = 5; } }
+                            }
+                            Line {}
+                            RecentHistory { entries: root.activity; vertical-stretch: 1; }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 19px; spacing: 18px;
+                    Sub { text: root.automatic; }
+                    if root.control == "auto": Sub { text: root.boost-time; }
+                    if root.control == "auto": Sub { text: root.grants; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Sub { text: root.listener; }
+                    Sub { text: root.runtime; horizontal-alignment: right; }
+                }
+            }
+            if root.page == 5: HistoryPage {
+                entries: root.matches;
+                query <=> root.query;
+                back => { root.page = 0; root.query = ""; }
+            }
+            if root.page == 1: VerticalLayout {
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 9px;
+                    Field { clearable: true; value <=> root.filter; hint: "搜索 Agent、进程名或 PID"; }
+                    Btn { label: "全部进程"; selected: !root.only-workers && !root.compact; clicked => { root.only-workers = false; root.compact = false; root.filter = ""; } }
+                    Btn { label: "仅根进程"; selected: root.compact; clicked => { root.compact = true; root.only-workers = false; } }
+                    Btn { label: "可调度任务"; selected: root.only-workers; clicked => { root.only-workers = true; root.compact = false; } }
+                }
+                Card {
+                    clip: true;
+                    VerticalLayout {
+                        padding: 12px; spacing: 4px;
+                        HorizontalLayout {
+                            height: 27px; padding-left: 8px; padding-right: 8px; spacing: 8px;
+                            Sub { text: "进程与来源"; horizontal-stretch: 1; }
+                            Sub { text: "PID"; width: 65px; }
+                            Sub { text: "CPU"; width: 58px; }
+                            Sub { text: "内存"; width: 71px; }
+                            Sub { text: "角色"; width: 85px; }
+                            Sub { text: "优先级"; width: 79px; }
+                        }
+                        Line {}
+                        if root.rows.length == 0: Txt { text: "没有匹配的进程"; color: Ink.dim; horizontal-alignment: center; }
+                        if root.rows.length > 0: ListView {
+                            for item in root.rows: Rectangle {
+                                height: 45px; border-radius: 4px;
+                                background: root.selection == item.pid && root.selected-born == item.born ? Ink.accent-bg : hit.has-hover ? Ink.hover : transparent;
+                                HorizontalLayout {
+                                    padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                    HorizontalLayout {
+                                        padding-left: min(item.depth,5) * 12px; spacing: 7px; horizontal-stretch: 1;
+                                        Rectangle { width: 2px; height: 24px; y: 10px; background: item.depth == 0 ? Ink.graph : Ink.border; }
+                                        VerticalLayout {
+                                            padding-top: 4px; padding-bottom: 4px;
+                                            Txt { text: item.name; font-size: 13px; font-weight: 550; min-width: 0px; }
+                                            HorizontalLayout {
+                                                spacing: 12px; alignment: start;
+                                                Sub { text: item.group; font-size: 11px; min-width: 0px; }
+                                                Sub { text: "PPID " + item.parent; font-size: 11px; }
+                                            }
+                                        }
+                                    }
+                                    Sub { width: 65px; text: item.pid; }
+                                    Txt { text: item.cpu; width: 58px; font-size: 12px; }
+                                    Sub { text: item.mem; width: 71px; }
+                                    Sub { text: item.role; width: 85px; }
+                                    Txt { width: 79px; text: item.status; color: item.marked ? Ink.amber : item.can-adjust ? Ink.bright : Ink.normal; font-size: 12px; }
+                                }
+                                hit := TouchArea { mouse-cursor: pointer; clicked => { root.selection = item.pid; root.selected-born = item.born; } }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px; height: 35px;
+                    Sub { text: root.selection == "" ? "选中进程可保护同一路径的程序" : "已选 PID " + root.selection + "，保护后将不再调整此程序"; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Btn { enabled: root.selection != ""; label: "保护该程序"; clicked => { root.action("protect",root.selection); root.selection = ""; root.selected-born = ""; } }
+                }
+            }
+            if root.page == 2: VerticalLayout {
+                spacing: 13px;
+                Card {
+                    height: 150px;
+                    VerticalLayout {
+                        padding: 17px; spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 8px; H2 { text: "应用分类"; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Sub { text: root.games; }
+                        }
+                        HorizontalLayout {
+                            spacing: 7px; alignment: start;
+                            for item in [{key:"games",label:"游戏"},{key:"work",label:"工作应用"},{key:"agents",label:"Agent 入口"},{key:"protected",label:"始终保护"}]: Btn {
+                                label: item.label; selected: item.key == root.rule-type; flat: true; clicked => { root.rule-type = item.key; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { value <=> root.draft; hint: "程序名或完整 .exe 路径"; submit => { if (root.draft != "") { root.action("add",root.draft); } } }
+                            Btn { label: "浏览…"; clicked => { root.action("browse",""); } }
+                            Btn { label: "添加规则"; primary: true; enabled: root.draft != ""; clicked => { root.action("add",root.draft); } }
+                        }
+                    }
+                }
+                Sub {
+                    height: 20px;
+                    text: root.rule-type == "agents" ? "填写专用 Agent 程序，避免选择通用终端或解释器" :
+                        root.rule-type == "protected" ? "已保护 Mihomo、迅雷和关键系统进程" :
+                        root.rule-type == "games" ? "自动识别 Steam、Epic 和 GOG 游戏，其他游戏可手动添加" : "工作应用在前台时，降低后台计算任务的优先级";
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 17px; spacing: 10px; H2 { text: "自定义规则"; height: 24px; }
+                        Line {}
+                        if root.rules.length == 0: Sub { text: "暂无自定义规则"; horizontal-alignment: center; }
+                        if root.rules.length > 0: ListView {
+                            for r in root.rules: Rectangle {
+                                height: 43px;
+                                HorizontalLayout {
+                                    padding-left: 4px; spacing: 10px;
+                                    Sub { text: r.category; width: 74px; }
+                                    Txt { text: r.entry; horizontal-stretch: 1; min-width: 0px; }
+                                    Btn { y: 5px; label: "移除"; flat: true; clicked => { root.action("remove-" + r.kind, r.entry); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.page == 3: VerticalLayout {
+                spacing: 12px;
+                Rectangle {
+                    height: 38px;
+                    Line { y: parent.height - self.height; }
+                    HorizontalLayout {
+                        spacing: 27px; alignment: start;
+                        for item[index] in ["节能与行为", "组件更新", "Agent 接入", "关于"]: SectionTab {
+                            label: item; selected: root.tab == index;
+                            clicked => { root.tab = index; }
+                        }
+                    }
+                }
+                if root.tab == 0: Card {
+                    VerticalLayout {
+                        padding-left: 21px; padding-right: 21px; padding-top: 12px; padding-bottom: 10px; spacing: 1px;
+                        HorizontalLayout {
+                            height: 49px; padding-top: 8px; padding-bottom: 8px;
+                            Txt { text: "挂机等待时间"; font-weight: 550; }
+                            Rectangle { horizontal-stretch: 1; }
+                            for d in [1,5,10,15,30]: Btn {
+                                label: d + " 分钟"; selected: root.delay == d; flat: true;
+                                clicked => { root.change("idle_minutes", d + ""); }
+                            }
+                        }
+                        Line {}
+                        OptionRow { label: "挂机节能"; hint: "保持主机在线，空闲时停用睿频"; on: root.eco;
+                            flipped => { root.change("eco", root.eco ? "false" : "true"); } }
+                        OptionRow { label: "按需加速"; hint: "Agent 计算时允许睿频，负载降低 20 秒后恢复节能"; on: root.boost;
+                            flipped => { root.change("burst",root.boost ? "false" : "true"); } }
+                        OptionRow { label: "挂机时允许屏幕熄灭"; hint: "空闲 5 分钟后熄屏。需要远程操作时建议关闭"; on: root.screen;
+                            flipped => { root.change("screen",root.screen ? "false" : "true"); } }
+                        Line {}
+                        OptionRow { label: "登录后自动启动"; hint: "当前用户登录时在托盘运行"; on: root.startup;
+                            flipped => { root.change("autostart",root.startup ? "false" : "true"); } }
+                        OptionRow { label: "浅色外观"; hint: "仅用于 QuietShift 面板"; on: root.light;
+                            flipped => { root.change("theme",root.light ? "dark" : "light"); } }
+                        Line {}
+                        HorizontalLayout {
+                            height: 61px;
+                            VerticalLayout {
+                                alignment: center; spacing: 3px;
+                                Txt { text: root.etw ? "增强监听" : "普通监听"; font-weight: 550; }
+                                Sub { text: root.etw ? "实时接收进程事件" : "增强监听需要管理员授权，取消后继续普通监听"; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if !root.etw: Btn { y: 14px; label: "启用增强监听"; clicked => { root.action("enhance",""); } }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+                if root.tab == 1: Card {
+                    VerticalLayout {
+                        padding: 21px; spacing: 13px;
+                        HorizontalLayout {
+                            height: 32px;
+                            H2 { text: "当前版本  " + root.version; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Txt { text: root.update; color: root.pending == "" ? Ink.normal : Ink.accent; }
+                        }
+                        Line {}
+                        Txt { text: "更新源"; height: 20px; font-weight: 550; }
+                        Field { value <=> root.feed; hint: "HTTPS 地址或本地目录，留空关闭检查"; }
+                        Sub { text: "每 6 小时检查一次，仅下载有变化的组件并验证签名"; height: 21px; }
+                        HorizontalLayout {
+                            spacing: 10px; alignment: start;
+                            Btn { label: "保存地址"; clicked => { root.change("feed", root.feed); } }
+                            Btn { label: root.busy ? "检查中…" : "检查更新"; enabled: !root.busy && root.feed != "";
+                                clicked => { root.action("check", root.feed); } }
+                            if root.pending != "": Btn { label: "重启到 " + root.pending; primary: true; enabled: !root.busy; clicked => { root.action("apply",""); } }
+                            if root.previous != "": Btn { label: "切回 " + root.previous; enabled: !root.busy; clicked => { root.action("rollback",""); } }
+                        }
+                        OptionRow { label: "空闲时自动重启 QuietShift"; hint: "挂机且没有计算任务或加速申请时更新。电脑不会重启"; on: root.unattended;
+                            flipped => { root.change("auto_update", root.unattended ? "false" : "true"); } }
+                        Line {}
+                        Sub { text: "可更新运行核心、面板、Agent 规则和 MCP 桥接程序"; height: 21px; }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+                if root.tab == 2: Card {
+                    VerticalLayout {
+                        padding: 21px; spacing: 14px;
+                        H2 { text: "本地 MCP 服务"; height: 26px; }
+                        OptionRow { label: "允许 Agent 申请临时性能"; hint: "每次 30 至 900 秒。游戏和工作场景优先"; on: root.mcp;
+                            flipped => { root.change("mcp",root.mcp ? "false" : "true"); } }
+                        Line {}
+                        Txt { text: "MCP 配置"; height: 23px; font-weight: 600; }
+                        Sub { text: "将配置粘贴到 Agent 的 MCP 设置。仅使用本地标准输入输出"; height: 19px; }
+                        HorizontalLayout {
+                            spacing: 10px; alignment: start;
+                            Btn { label: "复制 JSON 配置"; clicked => { root.action("copy-json",""); } }
+                            Btn { label: "复制 Codex TOML"; clicked => { root.action("copy-toml",""); } }
+                        }
+                        Line {}
+                        Txt { text: "QuietShift 技能"; height: 24px; font-weight: 600; }
+                        Sub { text: "复制 quietshift 文件夹到客户端的 skills 目录，重新加载即可使用"; height: 20px; }
+                        HorizontalLayout { alignment: start; Btn { label: "打开技能目录"; clicked => { root.action("skills",""); } } }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+                if root.tab == 3: Card {
+                    VerticalLayout {
+                        padding: 24px; spacing: 6px;
+                        HorizontalLayout {
+                            height: 66px; spacing: 14px;
+                            Image { source: @image-url("../../../lab/design/logo.svg"); width: 46px; height: 46px; y: 10px; }
+                            VerticalLayout {
+                                alignment: center; spacing: 3px;
+                                Txt { text: "QuietShift"; font-size: 21px; font-family: "Segoe UI"; font-weight: 700; }
+                                Sub { text: "Windows 本地进程与电源调度"; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Jump { y: 17px; label: "组件更新"; clicked => { root.tab = 1; } }
+                        }
+                        Rectangle { height: 4px; }
+                        Line {}
+                        InfoRow { label: "发布版本"; value: root.version; }
+                        InfoRow { label: "运行平台"; value: "Windows 11 x64"; }
+                        InfoRow { label: "进程监听"; value: root.listener; }
+                        InfoRow { label: "运行时间"; value: root.uptime; }
+                        InfoRow { label: "核心内存"; value: root.ram; }
+                        Line {}
+                        HorizontalLayout {
+                            height: 46px;
+                            Sub { text: "进程识别与调度均在本机完成"; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Jump { y: 7px; label: "第三方许可"; clicked => { root.action("notices",""); } }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+            }
+        }
+    }
+    if root.toast != "": Rectangle {
+        width: min(root.width - 40px, 450px); height: 42px; y: parent.height - 60px; border-radius: 7px;
+        background: Ink.bright;
+        Txt { x: 10px; width: parent.width - 20px; text: root.toast; color: Ink.card; horizontal-alignment: center; }
+    }
+}
