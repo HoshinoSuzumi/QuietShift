@@ -128,68 +128,246 @@ fn matches(list: &[String], name: &str, path: &Option<PathBuf>) -> bool {
                 .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(s))
     })
 }
-fn cli_entry(raw: &str) -> String {
-    let line = raw.trim();
-    let tail = if let Some(q) = line.strip_prefix('"') {
-        q.split_once('"').map_or("", |(_, r)| r)
-    } else {
-        line.split_once(char::is_whitespace).map_or("", |(_, r)| r)
+fn split_args(raw: &str, limit: usize) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_quote = false;
+    for ch in raw.chars() {
+        if ch == '"' {
+            in_token = true;
+            in_quote = !in_quote;
+        } else if ch.is_whitespace() && !in_quote {
+            if in_token {
+                args.push(std::mem::take(&mut cur));
+                in_token = false;
+                if args.len() >= limit {
+                    return args;
+                }
+            }
+        } else {
+            in_token = true;
+            cur.push(ch);
+        }
     }
-    .trim();
-    let mut tail = tail;
-    for _ in 0..12 {
-        if !tail.starts_with('-')
-            || tail.starts_with("-m ")
-            || tail.starts_with("-e ")
-            || tail.starts_with("-c ")
-        {
+    if in_token && args.len() < limit {
+        args.push(cur);
+    }
+    args
+}
+fn normalize_arg(s: &str) -> String {
+    s.replace('\\', "/").to_ascii_lowercase()
+}
+fn takes_value(name: &str, flag: &str) -> bool {
+    if flag.contains('=') {
+        return false;
+    }
+    if matches!(name, "python.exe" | "python3.exe" | "py.exe") {
+        matches!(flag, "-W" | "-X" | "--check-hash-based-pycs")
+    } else if name == "bun.exe" {
+        matches!(
+            flag,
+            "-r" | "--require"
+                | "--preload"
+                | "-c"
+                | "--config"
+                | "--cwd"
+                | "--env-file"
+                | "--conditions"
+                | "-C"
+                | "--tsconfig-override"
+                | "--define"
+                | "--loader"
+        )
+    } else {
+        matches!(
+            flag,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "-C"
+                | "--conditions"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "--input-type"
+                | "--title"
+                | "--redirect-warnings"
+                | "--diagnostic-dir"
+                | "--cpu-prof-dir"
+                | "--cpu-prof-name"
+                | "--cpu-prof-interval"
+                | "--heap-prof-dir"
+                | "--heap-prof-name"
+                | "--heap-prof-interval"
+                | "--inspect-port"
+                | "--debug-port"
+                | "--max-old-space-size"
+                | "--max-semi-space-size"
+                | "--stack-size"
+                | "--heapsnapshot-signal"
+                | "--openssl-config"
+                | "--test-name-pattern"
+                | "--test-reporter"
+                | "--test-reporter-destination"
+                | "--test-shard"
+                | "--watch-path"
+        )
+    }
+}
+fn parse_cli(name: &str, raw: &str) -> (String, Option<String>) {
+    let args = split_args(raw, 28);
+    let mut i = 1;
+    let is_py = matches!(name, "python.exe" | "python3.exe" | "py.exe");
+    let is_bun = name == "bun.exe";
+    let mut seen_bun_run = false;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            i += 1;
             break;
         }
-        tail = tail
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, s)| s)
-            .trim_start();
+        if is_py && matches!(tok, "-m" | "-c") {
+            return (
+                tok.to_ascii_lowercase(),
+                args.get(i + 1).map(|s| normalize_arg(s)),
+            );
+        }
+        if !is_py && matches!(tok, "-e" | "--eval" | "-p" | "--print") {
+            return (
+                tok.to_ascii_lowercase(),
+                args.get(i + 1).map(|s| normalize_arg(s)),
+            );
+        }
+        if tok.starts_with('-') {
+            if takes_value(name, tok) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if is_bun && !seen_bun_run && tok.eq_ignore_ascii_case("run") && i + 1 < args.len() {
+            seen_bun_run = true;
+            i += 1;
+            continue;
+        }
+        break;
     }
-    let arg = if let Some(q) = tail.strip_prefix('"') {
-        q.split('"').next().unwrap_or_default()
-    } else {
-        tail.split_whitespace().next().unwrap_or_default()
-    };
-    arg.replace('\\', "/").to_lowercase()
+    (
+        args.get(i).map(|s| normalize_arg(s)).unwrap_or_default(),
+        args.get(i + 1).map(|s| normalize_arg(s)),
+    )
+}
+fn cli_entry(raw: &str) -> String {
+    parse_cli("node.exe", raw).0
+}
+fn is_playwright_browser(name: &str, path: Option<&PathBuf>) -> bool {
+    matches!(
+        name,
+        "chrome.exe" | "chromium.exe" | "firefox.exe" | "playwright.exe"
+    ) && path.is_some_and(|p| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/ms-playwright/")
+    })
 }
 fn classify_command(catalog: &Catalog, name: &str, raw: &str) -> (Option<String>, bool) {
-    let entry = cli_entry(raw);
+    let (entry, next) = parse_cli(name, raw);
+    let is_js = [".js", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| entry.ends_with(ext));
     if name == "node.exe" || name == "bun.exe" {
         for (k, v) in &catalog.entrypoints {
-            if entry.contains(k)
-                && [".js", ".mjs", ".cjs"]
-                    .iter()
-                    .any(|ext| entry.ends_with(ext))
-            {
+            if is_js && entry.contains(k) {
                 return (Some(v.clone()), false);
             }
         }
+        let exact_suffix = [
+            "/vitest.mjs",
+            "/vitest.js",
+            "/jest.js",
+            "/jest-cli/bin/jest.js",
+            "/tsc",
+            "/tsc.js",
+            "/vue-tsc.js",
+            "/webpack.js",
+            "/webpack-cli/bin/cli.js",
+            "/eslint.js",
+            "/vite.js",
+            "/rollup/dist/bin/rollup",
+            "/tsup/dist/cli-default.js",
+            "/rsbuild/bin/rsbuild.js",
+            "/rspack/bin/rspack.js",
+            "/prettier/bin/prettier.cjs",
+            "/prettier/bin-prettier.js",
+            "/stylelint/bin/stylelint.mjs",
+            "/oxlint/bin/oxlint",
+            "/biome/bin/biome",
+            "/turbo/bin/turbo",
+            "/next/dist/bin/next",
+            "/playwright/cli.js",
+            "/@playwright/test/cli.js",
+            "/playwright-core/cli.js",
+            "/playwright/lib/common/process.js",
+        ]
+        .iter()
+        .any(|e| entry.ends_with(e));
+        let worker_pool = ((entry.contains("/next/dist/compiled/jest-worker/")
+            || entry.contains("/jest-worker/"))
+            && entry.ends_with("/processchild.js"))
+            || ((entry.contains("/next/dist/build/") || entry.contains("/next/dist/export/"))
+                && is_js)
+            || (entry.contains("/vitest/dist/workers/") && is_js)
+            || (entry.contains("/tinypool/dist/") && is_js)
+            || ((entry.contains("/playwright/lib/worker/")
+                || entry.contains("/@playwright/test/"))
+                && is_js);
+        let bun_cmd = name == "bun.exe" && matches!(entry.as_str(), "test" | "build");
+        return (None, exact_suffix || worker_pool || bun_cmd);
     }
-    let job = [
-        "/vitest.mjs",
-        "/jest.js",
-        "/tsc",
-        "/tsc.js",
-        "/webpack.js",
-        "/eslint.js",
-        "/vite.js",
-        "/next/dist/bin/next",
-        "/playwright/cli.js",
-    ]
-    .iter()
-    .any(|e| entry.ends_with(e));
-    let raw = raw.to_ascii_lowercase();
-    let python_test = matches!(name, "python.exe" | "python3.exe" | "py.exe")
-        && entry == "-m"
-        && [" -m pytest", " -m unittest", " -m compileall", " -m build"]
-            .iter()
-            .any(|a| raw.contains(a));
-    (None, job || python_test)
+    if matches!(name, "python.exe" | "python3.exe" | "py.exe") {
+        let python_module = entry == "-m"
+            && matches!(
+                next.as_deref(),
+                Some(
+                    "pytest"
+                        | "unittest"
+                        | "compileall"
+                        | "build"
+                        | "mypy"
+                        | "pyright"
+                        | "ruff"
+                        | "flake8"
+                        | "pylint"
+                        | "black"
+                        | "isort"
+                        | "coverage"
+                        | "tox"
+                        | "nox"
+                )
+            );
+        let python_script = [
+            "/pytest",
+            "/pytest.exe",
+            "/pytest-script.py",
+            "/mypy",
+            "/mypy.exe",
+            "/ruff",
+            "/ruff.exe",
+            "/pyright",
+            "/pyright.exe",
+            "/flake8",
+            "/flake8.exe",
+            "/pylint",
+            "/pylint.exe",
+        ]
+        .iter()
+        .any(|s| entry.ends_with(s));
+        return (None, python_module || python_script);
+    }
+    (None, false)
 }
 impl Book {
     pub fn new() -> Res<Self> {
@@ -256,19 +434,30 @@ impl Book {
                 role = Role::Controller
             } else if let Some(a) = self.rules.apps.get(name) {
                 role = Role::App;
-                let dsh_controller = name == "deepseek harness.exe"
-                    && system::command(pid, row.born).is_some_and(|cmd| {
-                        let entry = cli_entry(&cmd);
-                        entry.contains("/dsh/") && entry.ends_with("/index.js")
-                    });
-                if dsh_controller {
-                    role = Role::Controller;
-                    agent = Some(a.clone());
-                } else if !self
+                let dsh_entry = if name == "deepseek harness.exe" {
+                    system::command(pid, row.born).map(|cmd| cli_entry(&cmd))
+                } else {
+                    None
+                };
+                let same_parent = self
                     .entries
                     .get(&row.parent)
-                    .is_some_and(|p| p.row.name == *name)
+                    .is_some_and(|p| p.row.name == *name);
+                if dsh_entry
+                    .as_deref()
+                    .is_some_and(|e| e.contains("/dsh/") && e.ends_with("/index.js"))
                 {
+                    role = Role::Controller;
+                    agent = Some(a.clone());
+                } else if dsh_entry
+                    .as_deref()
+                    .is_some_and(|e| e.contains("/dsh/") && e.ends_with("/runner.js"))
+                {
+                    role = Role::Helper;
+                    if !same_parent {
+                        agent = Some(a.clone());
+                    }
+                } else if !same_parent {
                     agent = Some(a.clone())
                 }
             } else if name == "language_server_windows_x64.exe"
@@ -278,7 +467,9 @@ impl Book {
             {
                 role = Role::Controller;
                 agent = Some("Antigravity".into())
-            } else if self.rules.workers.contains(name) {
+            } else if self.rules.workers.contains(name)
+                || is_playwright_browser(name, path.as_ref())
+            {
                 role = Role::Worker
             } else if matches!(
                 name.as_str(),
@@ -557,5 +748,243 @@ mod tests {
             .0
             .is_some()
         );
+    }
+
+    #[test]
+    fn classifier_playwright_and_nextjs_and_vitest() {
+        let c = Catalog::load().unwrap();
+
+        // Playwright CLI and workers (including quoted --require value with spaces)
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#""C:\Program Files\nodejs\node.exe" --require "C:\path with space\hook.cjs" C:\repo\node_modules\@playwright\test\cli.js test"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node "C:\repo\node_modules\playwright\lib\common\process.js""#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node "C:\repo\node_modules\playwright\lib\worker\workerMain.js""#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\mcp\node_modules\@playwright\mcp\cli.js"#
+            ),
+            (None, false)
+        );
+
+        // Next.js build / export / jest-worker subprocesses
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\next\dist\bin\next build"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\next\dist\compiled\jest-worker\processChild.js"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\next\dist\build\webpack-build\impl.js"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\next\dist\export\worker.js"#
+            ),
+            (None, true)
+        );
+
+        // Vitest & Jest & Tinypool workers
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node --conditions development C:\repo\node_modules\vitest\dist\workers\forks.js"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\tinypool\dist\entry\process.js"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\jest-worker\build\processChild.js"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\jest-cli\bin\jest.js"#
+            ),
+            (None, true)
+        );
+
+        // Bundlers & TypeScript with value flags
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node --import tsx/esm C:\repo\node_modules\typescript\bin\tsc --noEmit"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\webpack-cli\bin\cli.js --mode production"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\rollup\dist\bin\rollup -c"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\repo\node_modules\tsup\dist\cli-default.js"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node --env-file="C:\my repo\.env" C:\repo\node_modules\vite\bin\vite.js build"#
+            ),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn classifier_python_bun_dsh_and_negatives() {
+        let c = Catalog::load().unwrap();
+
+        // Real MCP / app servers must NOT be misclassified as workers
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\Users\timothy\.config\magpie\mcp-npm\7f34\node_modules\@todiagram\todiagram-mcp\dist\index.js"#
+            ),
+            (None, false)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "node.exe",
+                r#"node C:\Users\timothy\.config\magpie\mcp-npm\bcfa\node_modules\rea-agents\scripts\rea.mjs mcp"#
+            ),
+            (None, false)
+        );
+        assert_eq!(
+            classify_command(
+                &c,
+                "python.exe",
+                r#""C:\blender_mcp\mcp\.venv\Scripts\python.exe" "C:\blender_mcp\mcp\.venv\Scripts\blender-mcp.exe""#
+            ),
+            (None, false)
+        );
+
+        // Python flags & venv script workers
+        assert!(classify_command(&c, "python.exe", "python -X utf8 -m pytest -q").1);
+        assert!(classify_command(&c, "python.exe", "python -W ignore -m mypy src").1);
+        assert!(
+            classify_command(
+                &c,
+                "python.exe",
+                r#""C:\proj\.venv\Scripts\python.exe" "C:\proj\.venv\Scripts\pytest.exe""#
+            )
+            .1
+        );
+        assert!(!classify_command(&c, "python.exe", "python -m http.server").1);
+
+        // Bun direct subcommands & bun run --preload
+        assert!(classify_command(&c, "bun.exe", "bun test").1);
+        assert!(classify_command(&c, "bun.exe", "bun build ./src/index.ts").1);
+        assert!(
+            classify_command(
+                &c,
+                "bun.exe",
+                r#"bun run --preload "C:\a b\p.js" "C:\a b\node_modules\vitest\vitest.mjs""#
+            )
+            .1
+        );
+        assert!(!classify_command(&c, "bun.exe", r#"bun run "C:\a b\mcp.ts""#).1);
+
+        // DeepSeek Harness entrypoints
+        let dsh_host = cli_entry(
+            r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" --expose-internals "C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\index.js" foo"#,
+        );
+        assert!(dsh_host.contains("/dsh/") && dsh_host.ends_with("/index.js"));
+        let dsh_runner = cli_entry(
+            r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" "C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-subprocess-local\lib\runner.js" -- "C:\dsh-cua-windows.exe""#,
+        );
+        assert!(dsh_runner.contains("/dsh/") && dsh_runner.ends_with("/runner.js"));
+
+        // Playwright browser detection
+        let pw_chrome = PathBuf::from(
+            r"C:\Users\timothy\AppData\Local\ms-playwright\chromium-1208\chrome-win\chrome.exe",
+        );
+        let sys_chrome = PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        assert!(is_playwright_browser("chrome.exe", Some(&pw_chrome)));
+        assert!(!is_playwright_browser("chrome.exe", Some(&sys_chrome)));
+        assert!(!is_playwright_browser("chrome.exe", None));
+
+        // Catalog native workers check
+        for expected in [
+            "chrome-headless-shell.exe",
+            "turbo.exe",
+            "tsgo.exe",
+            "biome.exe",
+        ] {
+            assert!(
+                c.workers.contains(expected),
+                "missing expected worker in agents.json: {expected}"
+            );
+        }
     }
 }

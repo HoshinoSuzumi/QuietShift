@@ -63,7 +63,21 @@
     "pytest.exe",
     "vitest.exe",
     "jest.exe",
-    "deno.exe"
+    "deno.exe",
+    "chrome-headless-shell.exe",
+    "turbo.exe",
+    "biome.exe",
+    "oxlint.exe",
+    "tsgo.exe",
+    "rspack.exe",
+    "rolldown.exe",
+    "ruff.exe",
+    "mypy.exe",
+    "pyright.exe",
+    "clang-tidy.exe",
+    "mold.exe",
+    "sccache.exe",
+    "cargo-nextest.exe"
   ],
   "production": [
     "blender.exe",
