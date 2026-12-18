@@ -167,7 +167,7 @@ export component Field inherits Rectangle {
 export component Metric inherits Rectangle {
     in property <string> label;in property <string> value;in property <string> hint;in property <color> accent:Ink.bright;
     horizontal-stretch: 1;
-    VerticalLayout {padding-left:20px;padding-right:14px;padding-top:12px;padding-bottom:12px;spacing:2px;Sub{text:root.label;}Txt{text:root.value;font-size:23px;font-weight:650;color:root.accent;}Sub{text:root.hint;font-size:12px;}}
+    VerticalLayout {padding-left:16px;padding-right:12px;padding-top:12px;padding-bottom:12px;spacing:2px;Sub{text:root.label;}Txt{text:root.value;font-size:23px;font-weight:650;color:root.accent;}Sub{text:root.hint;font-size:12px;}}
 }
 export component InfoRow inherits Rectangle {
     in property <string> label;

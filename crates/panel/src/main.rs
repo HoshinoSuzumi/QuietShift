@@ -80,6 +80,116 @@ fn n(v: &Value) -> u64 {
 fn pct(v: &Value) -> SharedString {
     format!("{:.1}%", v.as_f64().unwrap_or(0.)).into()
 }
+fn watts(v: &Value) -> String {
+    match v.as_f64() {
+        Some(w) if w.is_finite() => format!("{w:.1} W"),
+        _ => "--".into(),
+    }
+}
+fn energy(wh: f64) -> String {
+    if !wh.is_finite() || wh <= 0.0 {
+        "0.00 Wh".into()
+    } else if wh < 10.0 {
+        format!("{wh:.2} Wh")
+    } else if wh < 1000.0 {
+        format!("{wh:.1} Wh")
+    } else {
+        format!("{:.2} kWh", wh / 1000.0)
+    }
+}
+fn sensor_summary(ps: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(cpu) = ps["cpu_source"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("CPU: {cpu}"));
+    }
+    if let Some(gpu) = ps["gpu_source"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(name) = ps["gpu_name"].as_str().filter(|s| !s.is_empty()) {
+            parts.push(format!("GPU: {name} ({gpu})"));
+        } else {
+            parts.push(format!("GPU: {gpu}"));
+        }
+    }
+    if parts.is_empty() {
+        "未检测到功耗传感器".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+fn domain_summary(
+    ps: &Value,
+    avg_key: &str,
+    peak_key: &str,
+    empty_msg: &str,
+    present: bool,
+) -> String {
+    if !present {
+        return empty_msg.into();
+    }
+    let avg = ps[avg_key]
+        .as_f64()
+        .map_or("--".into(), |w| format!("{w:.1}W"));
+    let peak = ps[peak_key]
+        .as_f64()
+        .map_or("--".into(), |w| format!("{w:.1}W"));
+    format!("均值 {avg} · 峰值 {peak}")
+}
+fn bucket_row(label: &str, tone: &str, b: &Value) -> PowerBucketRow {
+    let secs = n(&b["seconds"]);
+    let dur = if secs > 0 {
+        duration(secs)
+    } else {
+        "暂无".into()
+    };
+    let detail = match (b["cpu_avg_w"].as_f64(), b["gpu_avg_w"].as_f64()) {
+        (Some(c), Some(g)) => format!("CPU 均值 {c:.1}W · GPU 均值 {g:.1}W"),
+        (Some(c), None) => format!("CPU 均值 {c:.1}W"),
+        (None, Some(g)) => format!("GPU 均值 {g:.1}W"),
+        (None, None) => "暂无采样数据".into(),
+    };
+    let wh = if secs > 0 {
+        energy(b["wh"].as_f64().unwrap_or(0.0))
+    } else {
+        "--".into()
+    };
+    PowerBucketRow {
+        label: label.into(),
+        duration: dur.into(),
+        avg: watts(&b["avg_w"]).into(),
+        detail: detail.into(),
+        energy: wh.into(),
+        tone: tone.into(),
+    }
+}
+fn eco_comparison(ps: &Value, available: bool) -> String {
+    let eco = &ps["by_level"]["eco"];
+    let orig = &ps["by_level"]["original"];
+    match (eco["avg_w"].as_f64(), orig["avg_w"].as_f64()) {
+        (Some(eco_w), Some(orig_w)) if n(&eco["seconds"]) > 0 && n(&orig["seconds"]) > 0 => {
+            let diff = orig_w - eco_w;
+            if diff >= 0.5 {
+                match (eco["cpu_avg_w"].as_f64(), orig["cpu_avg_w"].as_f64()) {
+                    (Some(ec), Some(oc)) if oc - ec >= 0.1 => format!(
+                        "对比原计划：离开节能平均低 {diff:.1} W（CPU 低 {:.1} W）",
+                        oc - ec
+                    ),
+                    _ => format!("对比原计划：离开节能平均低 {diff:.1} W"),
+                }
+            } else if diff <= -0.5 {
+                format!(
+                    "对比原计划：离开节能期间平均高 {:.1} W（受当前后台负载影响）",
+                    -diff
+                )
+            } else {
+                "对比原计划：当前采样阶段整体功耗接近".into()
+            }
+        }
+        (Some(eco_w), None) if n(&eco["seconds"]) > 0 => {
+            format!("离开节能期间平均功耗 {eco_w:.1} W")
+        }
+        _ if available => "同时存在原计划与节能采样后将自动对比均耗差异".into(),
+        _ => String::new(),
+    }
+}
 fn duration(s: u64) -> String {
     if s < 60 {
         format!("{s} 秒")
@@ -240,16 +350,140 @@ fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
     app.set_cpu(pct(&s["cpu"]));
     app.set_agent_cpu(pct(&s["agent_cpu"]));
     app.set_games(format!("自动发现 {} 款游戏", s["games"]).into());
+    let ps = &s["power_stats"];
+    let power_available = on(&ps["available"]);
+    let eco_avg = ps["by_level"]["eco"]["avg_w"].as_f64();
+    let burst_avg = ps["by_level"]["burst"]["avg_w"].as_f64();
+    let total_wh = ps["total_wh"].as_f64().unwrap_or(0.0);
     app.set_automatic(if observe {
         "仅预览，不改动系统设置".into()
     } else if automatic {
-        format!("节能 {}", duration(n(&s["eco_seconds"]))).into()
+        format!(
+            "节能 {}{}",
+            duration(n(&s["eco_seconds"])),
+            eco_avg.map_or(String::new(), |w| format!(" ({w:.1}W)"))
+        )
+        .into()
     } else if s["pause_seconds"].is_number() {
         format!("{}后恢复调度", duration(n(&s["pause_seconds"]))).into()
     } else {
         "调度已暂停".into()
     });
-    app.set_boost_time(format!("加速 {}", duration(n(&s["burst_seconds"]))).into());
+    app.set_boost_time(
+        format!(
+            "加速 {}{}",
+            duration(n(&s["burst_seconds"])),
+            burst_avg.map_or(String::new(), |w| format!(" ({w:.1}W)"))
+        )
+        .into(),
+    );
+    app.set_energy_brief(
+        if power_available && total_wh > 0.0 {
+            format!("能耗 {}", energy(total_wh))
+        } else {
+            String::new()
+        }
+        .into(),
+    );
+    app.set_power_available(power_available);
+    app.set_power_label("实时功耗".into());
+    app.set_power_total(if power_available {
+        watts(&ps["total_w"]).into()
+    } else {
+        "--".into()
+    });
+    app.set_power_hint(
+        if !power_available {
+            "未检测到传感器".into()
+        } else {
+            match (ps["cpu_w"].as_f64(), ps["gpu_w"].as_f64()) {
+                (Some(c), Some(g)) => format!("CPU {c:.1} · GPU {g:.1}"),
+                (Some(c), None) => format!("CPU 封装 {c:.1} W"),
+                (None, Some(g)) => format!("GPU {g:.1} W"),
+                (None, None) => "正在采样…".into(),
+            }
+        }
+        .into(),
+    );
+    app.set_power_cpu_now(watts(&ps["cpu_w"]).into());
+    app.set_power_cpu_summary(
+        domain_summary(
+            ps,
+            "cpu_avg_w",
+            "cpu_peak_w",
+            "不支持或未启用",
+            ps["cpu_source"].is_string(),
+        )
+        .into(),
+    );
+    app.set_power_gpu_now(watts(&ps["gpu_w"]).into());
+    app.set_power_gpu_summary(
+        domain_summary(
+            ps,
+            "gpu_avg_w",
+            "gpu_peak_w",
+            "未检测到 NVIDIA 显卡",
+            ps["gpu_source"].is_string(),
+        )
+        .into(),
+    );
+    app.set_power_total_summary(
+        if !power_available {
+            "未检测到功耗传感器".into()
+        } else {
+            let avg = ps["avg_w"]
+                .as_f64()
+                .map_or("--".into(), |w| format!("{w:.1}W"));
+            format!("均耗 {avg} · 累计 {}", energy(total_wh))
+        }
+        .into(),
+    );
+    app.set_power_sensors(sensor_summary(ps).into());
+    app.set_power_eco_note(eco_comparison(ps, power_available).into());
+    let recent: Vec<f32> = ps["recent_w"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_f64())
+        .map(|w| w.max(0.0) as f32)
+        .collect();
+    let tail = if recent.len() > 16 {
+        &recent[recent.len() - 16..]
+    } else {
+        &recent[..]
+    };
+    let scale = tail.iter().copied().fold(30.0f32, f32::max);
+    let mut bars = [0.0f32; 16];
+    let offset = bars.len().saturating_sub(tail.len());
+    for (dst, &val) in bars[offset..].iter_mut().zip(tail.iter()) {
+        *dst = (val / scale).clamp(0.0, 1.0);
+    }
+    sync_rows(app.get_power_samples(), bars.to_vec(), |model| {
+        app.set_power_samples(model)
+    });
+    let level_rows = [
+        ("original", "原计划", "normal"),
+        ("eco", "离开节能", "eco"),
+        ("burst", "临时加速", "burst"),
+    ]
+    .into_iter()
+    .map(|(k, label, tone)| bucket_row(label, tone, &ps["by_level"][k]))
+    .collect();
+    sync_rows(app.get_power_level_rows(), level_rows, |model| {
+        app.set_power_level_rows(model)
+    });
+    let mode_rows = [
+        ("daily", "日常使用"),
+        ("away", "离开挂机"),
+        ("work", "专注工作"),
+        ("game", "游戏优先"),
+    ]
+    .into_iter()
+    .map(|(k, label)| bucket_row(label, "normal", &ps["by_mode"][k]))
+    .collect();
+    sync_rows(app.get_power_mode_rows(), mode_rows, |model| {
+        app.set_power_mode_rows(model)
+    });
     app.set_grants(format!("有效申请 {}", n(&s["leases"])).into());
     app.set_changed(
         n(if observe {
@@ -424,6 +658,9 @@ fn action(app: &App, tx: &Sender<Value>, s: &Value, key: &str, value: &str) -> R
             send(tx, "feed", json!(value.trim()));
             let _ = tx.send(json!({"op":"check"}));
         }
+        "reset-power" => {
+            tx.send(json!({"op":"reset_power"})).map_err(err)?;
+        }
         _ => {
             let _ = tx.send(json!({"op":key}));
         }
@@ -515,6 +752,7 @@ fn start() -> Res<()> {
                         let _ = slint::quit_event_loop();
                     }
                     Some("protect") => toast(&app, "程序已加入保护列表"),
+                    Some("reset_power") => toast(&app, "功耗统计已重置"),
                     Some("set") => {
                         if v["patch"]
                             .as_object()

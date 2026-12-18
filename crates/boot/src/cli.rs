@@ -78,7 +78,7 @@ fn run() -> Res<()> {
         }
         "help" | "--help" => {
             println!(
-                "qs status | open | auto | observe | pause | scene smart|daily|away|work|game | check | apply | rollback | quit | verify | activate <version> | --mcp | --version | set <JSON-object>"
+                "qs status | open | auto | observe | pause | scene smart|daily|away|work|game | power [reset] | check | apply | rollback | quit | verify | activate <version> | --mcp | --version | set <JSON-object>"
             );
             return Ok(());
         }
@@ -86,6 +86,11 @@ fn run() -> Res<()> {
     }
     let request = match verb {
         "status" | "open" | "check" | "apply" | "rollback" | "quit" | "ping" => json!({"op":verb}),
+        "power" => match args.get(1).map(String::as_str) {
+            None => json!({"op":"power"}),
+            Some("reset") if args.len() == 2 => json!({"op":"reset_power"}),
+            _ => return Err("用法: qs power [reset]".into()),
+        },
         "auto" | "pause" | "observe" => json!({"op":"set","patch":{"control":verb}}),
         "scene" => {
             let arg = args.get(1).ok_or("缺少场景")?;

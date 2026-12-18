@@ -10,6 +10,7 @@ mod policy;
 mod power;
 mod priority;
 mod system;
+mod telemetry;
 mod update;
 use book::{Book, Id};
 use policy::*;
@@ -25,6 +26,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use telemetry::Telemetry;
 use update::Updater;
 enum Msg {
     Error(String),
@@ -64,6 +66,7 @@ struct Core {
     since: Instant,
     counts: [u64; 3],
     last_account: Instant,
+    telemetry: Telemetry,
 }
 impl Core {
     fn new(tx: SyncSender<Msg>, etw: bool) -> Res<Self> {
@@ -131,6 +134,7 @@ impl Core {
             since: now,
             counts: [0; 3],
             last_account: now,
+            telemetry: Telemetry::new(),
         };
         c.history.record(
             "系统",
@@ -158,6 +162,8 @@ impl Core {
         self.counts[self.power.level as usize] +=
             now.duration_since(self.last_account).as_millis() as u64;
         self.last_account = now;
+        self.telemetry
+            .sample(now, self.power.level, self.policy.mode);
         if self.enhanced.is_some_and(|t| t.elapsed().as_secs() > 9) {
             self.enhanced = None;
             self.history
@@ -240,12 +246,36 @@ impl Core {
                 self.backoff = Some(now + Duration::from_secs(60))
             }
             if self.power.level != old {
+                let summary = self.telemetry.summary_text();
                 let (title, detail) = match self.power.level {
-                    Level::Original => ("恢复原计划", "使用原有电源设置"),
-                    Level::Eco => ("开启挂机节能", "停用睿频，保持在线"),
-                    Level::Burst => ("临时加速", "允许处理器睿频"),
+                    Level::Original => (
+                        "恢复原计划",
+                        if old == Level::Eco
+                            && let Some(avg) = self.telemetry.eco_avg_w()
+                        {
+                            format!("使用原有电源设置 · 节能均耗 {avg:.1}W")
+                        } else if let Some(s) = &summary {
+                            format!("使用原有电源设置 · 当前 {s}")
+                        } else {
+                            "使用原有电源设置".into()
+                        },
+                    ),
+                    Level::Eco => (
+                        "开启挂机节能",
+                        match &summary {
+                            Some(s) => format!("停用睿频，保持在线 · 切换时 {s}"),
+                            None => "停用睿频，保持在线".into(),
+                        },
+                    ),
+                    Level::Burst => (
+                        "临时加速",
+                        match &summary {
+                            Some(s) => format!("允许处理器睿频 · 当前 {s}"),
+                            None => "允许处理器睿频".into(),
+                        },
+                    ),
                 };
-                self.history.record("电源", title, detail)
+                self.history.record("电源", title, &detail)
             }
         }
         let mut preview = self.config.clone();
@@ -295,6 +325,7 @@ impl Core {
             self.policy.mode,
             self.power.level,
             self.priority.managed.len(),
+            self.telemetry.tray_line().as_deref(),
         );
         if now >= self.update.next
             && !self.config.feed.is_empty()
@@ -326,7 +357,7 @@ impl Core {
     fn status(&self, panel: bool) -> Value {
         let rows = self.book.rows(&self.priority.managed, &self.plan);
         let agents: HashSet<_> = self.book.roots.values().map(|r| r.name.as_str()).collect();
-        let mut status = json!({"config":self.config,"pid":std::process::id(),"version":self.update.version,"previous":self.update.previous,"mode":self.policy.mode,"label":self.policy.mode.label(),"reason":self.policy.reason,"power":self.power.level,"potential":self.policy.proposed,"online":self.awake,"cpu":self.book.cpu,"agent_cpu":self.book.agent_cpu,"agents":agents.len(),"agent_rows":rows,"tracked":self.book.entries.len(),"retained":self.book.graph.len(),"empty":self.book.graph.is_empty(),"games":self.book.lib.len(),"managed":self.priority.managed.len(),"planned":self.plan.len(),"leases":self.leases.len(),"error":self.error,"etw":self.live_events(),"private_kb":system::memory(),"update":self.update.message,"pending":self.update.pending,"updating":self.update.busy,"uptime":self.since.elapsed().as_secs(),"eco_seconds":self.counts[1]/1000,"burst_seconds":self.counts[2]/1000,"pause_seconds":self.pause.map(|(t,_)|t.saturating_duration_since(Instant::now()).as_secs())});
+        let mut status = json!({"config":self.config,"pid":std::process::id(),"version":self.update.version,"previous":self.update.previous,"mode":self.policy.mode,"label":self.policy.mode.label(),"reason":self.policy.reason,"power":self.power.level,"power_stats":self.telemetry.snapshot(),"potential":self.policy.proposed,"online":self.awake,"cpu":self.book.cpu,"agent_cpu":self.book.agent_cpu,"agents":agents.len(),"agent_rows":rows,"tracked":self.book.entries.len(),"retained":self.book.graph.len(),"empty":self.book.graph.is_empty(),"games":self.book.lib.len(),"managed":self.priority.managed.len(),"planned":self.plan.len(),"leases":self.leases.len(),"error":self.error,"etw":self.live_events(),"private_kb":system::memory(),"update":self.update.message,"pending":self.update.pending,"updating":self.update.busy,"uptime":self.since.elapsed().as_secs(),"eco_seconds":self.counts[1]/1000,"burst_seconds":self.counts[2]/1000,"pause_seconds":self.pause.map(|(t,_)|t.saturating_duration_since(Instant::now()).as_secs())});
         if panel {
             status["events"] = json!(self.history.entries());
         } else {
@@ -431,7 +462,7 @@ impl Core {
             "可申请"
         };
         Ok(
-            json!({"mode":self.policy.mode,"control":self.config.control,"game_active":self.policy.mode==Mode::Game,"recognized":who.is_some(),"permitted":permitted,"granted":active.is_some(),"remaining_seconds":active.map_or(0,|l|l.until.saturating_duration_since(Instant::now()).as_secs()+1),"reason":why,"power":self.power.level}),
+            json!({"mode":self.policy.mode,"control":self.config.control,"game_active":self.policy.mode==Mode::Game,"recognized":who.is_some(),"permitted":permitted,"granted":active.is_some(),"remaining_seconds":active.map_or(0,|l|l.until.saturating_duration_since(Instant::now()).as_secs()+1),"reason":why,"power":self.power.level,"power_w":self.telemetry.brief_json()}),
         )
     }
     fn process(&mut self, e: Event) {
@@ -505,6 +536,12 @@ impl Core {
                     self.last_ui = Some(Instant::now())
                 }
                 return Ok(self.status(panel));
+            }
+            "power" => return Ok(self.telemetry.snapshot()),
+            "reset_power" => {
+                self.telemetry.reset();
+                self.history
+                    .record("电源", "重置功耗统计", "重新累计本次运行能耗");
             }
             "set" => self.set(&q["patch"])?,
             "pause15" => self.tray(5)?,

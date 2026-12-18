@@ -1,7 +1,9 @@
 import { Ink, Txt, Sub, H2, Card, Btn, Jump, SectionTab, Nav, OptionRow, Field, Metric, InfoRow, Line } from "widgets.slint";
 import { ListView, Palette } from "std-widgets.slint";
 import { RecentHistory, HistoryPage, LogRow } from "history.slint";
+import { PowerPage, PowerBucketRow } from "power.slint";
 export { LogRow } from "history.slint";
+export { PowerBucketRow } from "power.slint";
 
 export struct Group { label: string, count: string, cpu: string, workers: string }
 export struct Row {
@@ -32,6 +34,21 @@ export component App inherits Window {
     in-out property <string> selection; in-out property <string> selected-born;
     in-out property <bool> only-workers: false; in-out property <bool> compact: false; in-out property <bool> light: false; in-out property <int> tab: 0;
     in property <[float]> samples;
+    in property <bool> power-available;
+    in property <string> power-label: "实时功耗";
+    in property <string> power-total: "--";
+    in property <string> power-hint;
+    in property <string> energy-brief;
+    in property <string> power-cpu-now: "--";
+    in property <string> power-cpu-summary;
+    in property <string> power-gpu-now: "--";
+    in property <string> power-gpu-summary;
+    in property <string> power-total-summary;
+    in property <string> power-sensors;
+    in property <string> power-eco-note;
+    in property <[float]> power-samples;
+    in property <[PowerBucketRow]> power-level-rows;
+    in property <[PowerBucketRow]> power-mode-rows;
     function sync-theme() {
         Ink.light = root.light;
         Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark;
@@ -60,7 +77,7 @@ export component App inherits Window {
                     Txt { text: "QuietShift"; font-size: 19px; font-weight: 700; font-family: "Segoe UI"; }
                 }
                 Rectangle { height: 19px; }
-                Nav { label: "运行概览"; icon: @image-url("../../../lab/design/nav-overview.svg"); current: root.page == 0 || root.page == 5; clicked => { root.page = 0; } }
+                Nav { label: "运行概览"; icon: @image-url("../../../lab/design/nav-overview.svg"); current: root.page == 0 || root.page == 5 || root.page == 6; clicked => { root.page = 0; } }
                 Nav { label: "Agent 进程"; icon: @image-url("../../../lab/design/nav-processes.svg"); current: root.page == 1; clicked => { root.page = 1; } }
                 Nav { label: "调度规则"; icon: @image-url("../../../lab/design/nav-rules.svg"); current: root.page == 2; clicked => { root.page = 2; } }
                 Nav { label: "设置与更新"; icon: @image-url("../../../lab/design/nav-settings.svg"); current: root.page == 3; clicked => { root.page = 3; } }
@@ -71,9 +88,22 @@ export component App inherits Window {
                 }
                 Line {}
                 VerticalLayout {
-                    height: 58px; padding-top: 10px; padding-left: 9px; spacing: 3px;
+                    height: root.online && root.power-available ? 76px : 58px; padding-top: 10px; padding-left: 9px; spacing: 3px;
                     Txt { text: root.online ? "核心在线" : "正在连接"; color: root.online ? Ink.success : Ink.dim; font-size: 13px; font-weight: 600; }
                     Sub { text: root.online ? "内存   " + root.ram : ""; }
+                    if root.online && root.power-available: Rectangle {
+                        height: 18px; border-radius: 4px;
+                        background: side-power.has-hover ? Ink.rail-hover : transparent;
+                        Sub {
+                            x: 0; width: parent.width; height: parent.height;
+                            text: "功耗   " + root.power-total;
+                            color: side-power.has-hover ? Ink.accent : Ink.dim;
+                        }
+                        side-power := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.page = 6; }
+                        }
+                    }
                 }
             }
         }
@@ -83,7 +113,7 @@ export component App inherits Window {
                 height: 60px; padding-top: 18px; spacing: 12px;
                 Txt {
                     font-size: 21px; font-weight: 700;
-                    text: root.page == 0 ? "运行概览" : root.page == 1 ? "Agent 进程" : root.page == 2 ? "调度规则" : root.page == 5 ? "调度记录" : "设置与更新";
+                    text: root.page == 0 ? "运行概览" : root.page == 1 ? "Agent 进程" : root.page == 2 ? "调度规则" : root.page == 5 ? "调度记录" : root.page == 6 ? "功耗统计" : "设置与更新";
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Rectangle {
@@ -152,7 +182,7 @@ export component App inherits Window {
                         Metric {
                             label: "Agent CPU"; value: root.agent-cpu; hint: "系统 CPU   " + root.cpu; accent: Ink.bright;
                             Rectangle {
-                                x: parent.width - self.width - 18px; width: 77px; height: 36px;
+                                x: parent.width - self.width - 12px; y: 16px; width: 62px; height: 34px;
                                 HorizontalLayout {
                                     spacing: 2px;
                                     for sample in root.samples: Rectangle {
@@ -162,6 +192,34 @@ export component App inherits Window {
                                     }
                                 }
                                 Line { y: parent.height - 1px; }
+                            }
+                        }
+                        Rectangle { width: 1px; height: 64px; y: 18px; background: Ink.border; }
+                        Rectangle {
+                            horizontal-stretch: 1; border-radius: 6px;
+                            background: power-hit.has-hover ? Ink.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "实时功耗，点击查看统计";
+                            accessible-action-default => { root.page = 6; }
+                            Metric {
+                                width: parent.width; height: parent.height;
+                                label: root.power-label; value: root.power-total; hint: root.power-hint;
+                                accent: root.power-available ? root.tint : Ink.dim;
+                            }
+                            Image {
+                                x: parent.width - self.width - 12px; y: 14px; width: 14px; height: 14px;
+                                source: @image-url("chevron-right.svg");
+                                colorize: power-hit.has-hover || power-key.has-focus ? Ink.accent : Ink.dim;
+                            }
+                            power-key := FocusScope {
+                                key-pressed(ev) => {
+                                    if (ev.text == Key.Return || ev.text == " ") { root.page = 6; return accept; }
+                                    return reject;
+                                }
+                            }
+                            power-hit := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.page = 6; }
                             }
                         }
                         Rectangle { width: 1px; height: 64px; y: 18px; background: Ink.border; }
@@ -216,10 +274,11 @@ export component App inherits Window {
                     }
                 }
                 HorizontalLayout {
-                    height: 19px; spacing: 18px;
+                    height: 19px; spacing: 14px;
                     Sub { text: root.automatic; }
                     if root.control == "auto": Sub { text: root.boost-time; }
                     if root.control == "auto": Sub { text: root.grants; }
+                    if root.energy-brief != "": Sub { text: root.energy-brief; }
                     Rectangle { horizontal-stretch: 1; }
                     Sub { text: root.listener; }
                     Sub { text: root.runtime; horizontal-alignment: right; }
@@ -229,6 +288,23 @@ export component App inherits Window {
                 entries: root.matches;
                 query <=> root.query;
                 back => { root.page = 0; root.query = ""; }
+            }
+            if root.page == 6: PowerPage {
+                available: root.power-available;
+                tint: root.tint;
+                cpu-now: root.power-cpu-now;
+                cpu-summary: root.power-cpu-summary;
+                gpu-now: root.power-gpu-now;
+                gpu-summary: root.power-gpu-summary;
+                total-now: root.power-total;
+                total-summary: root.power-total-summary;
+                sensors: root.power-sensors;
+                eco-note: root.power-eco-note;
+                samples: root.power-samples;
+                level-rows: root.power-level-rows;
+                mode-rows: root.power-mode-rows;
+                back => { root.page = 0; }
+                reset => { root.action("reset-power", ""); }
             }
             if root.page == 1: VerticalLayout {
                 spacing: 12px;
@@ -462,6 +538,7 @@ export component App inherits Window {
                         InfoRow { label: "进程监听"; value: root.listener; }
                         InfoRow { label: "运行时间"; value: root.uptime; }
                         InfoRow { label: "核心内存"; value: root.ram; }
+                        InfoRow { label: "功耗传感"; value: root.power-sensors; }
                         Line {}
                         HorizontalLayout {
                             height: 46px;

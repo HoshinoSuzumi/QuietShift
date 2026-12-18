@@ -121,6 +121,37 @@ fn fixture() -> Value {
         "update":"已是最新版本","previous":"0.1.0-rc.1+3"});
     s["events"] = json!(events);
     s["agent_rows"] = json!(processes);
+    s["power_stats"] = json!({
+        "available": true,
+        "cpu_w": 34.2,
+        "gpu_w": 18.0,
+        "total_w": 52.2,
+        "cpu_avg_w": 22.8,
+        "gpu_avg_w": 17.5,
+        "avg_w": 40.3,
+        "cpu_peak_w": 68.4,
+        "gpu_peak_w": 112.0,
+        "peak_w": 174.5,
+        "cpu_wh": 26.980,
+        "gpu_wh": 20.708,
+        "total_wh": 47.688,
+        "sample_seconds": 4260,
+        "cpu_source": "Windows EMI",
+        "gpu_source": "NVIDIA NVML",
+        "gpu_name": "NVIDIA GeForce RTX 3060",
+        "by_level": {
+            "original": { "seconds": 1500, "avg_w": 51.0, "cpu_avg_w": 32.0, "gpu_avg_w": 19.0, "wh": 21.250, "cpu_wh": 13.333, "gpu_wh": 7.917 },
+            "eco": { "seconds": 2580, "avg_w": 29.5, "cpu_avg_w": 13.0, "gpu_avg_w": 16.5, "wh": 21.142, "cpu_wh": 9.317, "gpu_wh": 11.825 },
+            "burst": { "seconds": 180, "avg_w": 105.9, "cpu_avg_w": 86.6, "gpu_avg_w": 19.3, "wh": 5.296, "cpu_wh": 4.330, "gpu_wh": 0.966 }
+        },
+        "by_mode": {
+            "daily": { "seconds": 1200, "avg_w": 48.0, "cpu_avg_w": 29.5, "gpu_avg_w": 18.5, "wh": 16.000, "cpu_wh": 9.833, "gpu_wh": 6.167 },
+            "away": { "seconds": 2760, "avg_w": 34.5, "cpu_avg_w": 17.8, "gpu_avg_w": 16.7, "wh": 26.438, "cpu_wh": 13.647, "gpu_wh": 12.791 },
+            "work": { "seconds": 180, "avg_w": 52.0, "cpu_avg_w": 34.0, "gpu_avg_w": 18.0, "wh": 2.600, "cpu_wh": 1.700, "gpu_wh": 0.900 },
+            "game": { "seconds": 120, "avg_w": 79.5, "cpu_avg_w": 54.0, "gpu_avg_w": 25.5, "wh": 2.650, "cpu_wh": 1.800, "gpu_wh": 0.850 }
+        },
+        "recent_w": [28.4, 29.1, 30.2, 41.5, 58.0, 62.3, 55.1, 48.9, 44.0, 46.2, 51.4, 53.8, 50.1, 49.0, 51.8, 52.2]
+    });
     s
 }
 
@@ -157,6 +188,14 @@ fn views_and_filters() {
     assert_eq!(app.get_version(), "v0.1.0+4");
     assert_eq!(app.get_previous(), "v0.1.0-rc.1+3");
     assert_eq!(app.get_pending(), "");
+    assert!(app.get_power_available());
+    assert_eq!(app.get_power_total(), "52.2 W");
+    assert_eq!(app.get_power_hint(), "CPU 34.2 · GPU 18.0");
+    assert_eq!(app.get_energy_brief(), "能耗 47.7 Wh");
+    assert_eq!(app.get_power_level_rows().row_count(), 3);
+    assert_eq!(app.get_power_mode_rows().row_count(), 4);
+    assert!(app.get_power_eco_note().contains("21.5 W"));
+    assert!(app.get_power_eco_note().contains("19.0 W"));
     s["pending"] = json!("0.1.1+5");
     render(&app, &s, false, &mut samples);
     assert_eq!(app.get_pending(), "v0.1.1+5");
@@ -175,6 +214,7 @@ fn views_and_filters() {
             (3, 2, "mcp"),
             (3, 3, "about"),
             (5, 0, "history"),
+            (6, 0, "power"),
         ] {
             app.set_page(page);
             app.set_tab(tab);
@@ -215,6 +255,14 @@ fn views_and_filters() {
         app.get_selection().is_empty(),
         "PID reused by a different process"
     );
+    let mut no_sensor = fixture();
+    no_sensor["power_stats"] = json!({"available": false});
+    render(&app, &no_sensor, false, &mut samples);
+    assert!(!app.get_power_available());
+    assert_eq!(app.get_power_total(), "--");
+    assert_eq!(app.get_power_hint(), "未检测到传感器");
+    assert_eq!(app.get_energy_brief(), "");
+    assert_eq!(app.get_power_sensors(), "未检测到功耗传感器");
 }
 fn click(win: &MinimalSoftwareWindow, x: usize, y: usize) {
     pointer(win, x, y);
@@ -303,6 +351,12 @@ fn navigation_and_live_history() {
     assert_eq!(app.get_tab(), 3);
     click(&win, 946, 184);
     assert_eq!(app.get_tab(), 1);
+    app.set_page(0);
+    paint(&win);
+    click(&win, 700, 295);
+    assert_eq!(app.get_page(), 6);
+    click(&win, 250, 93);
+    assert_eq!(app.get_page(), 0);
 }
 #[test]
 fn scaled_scrolled_process_list() {

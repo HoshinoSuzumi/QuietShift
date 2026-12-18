@@ -100,6 +100,8 @@ try:
     print('OK activation rejects modified payload',flush=True)
     with concurrent.futures.ThreadPoolExecutor(8) as pool:assert all(x['version']==V1 for x in pool.map(lambda _:q('ping'),range(35)))
     print('OK concurrent IPC calls',flush=True)
+    st=q('status');assert isinstance(st.get('power_stats'),dict);ps=q('power');assert isinstance(ps,dict) and 'available' in ps and isinstance(ps.get('by_level'),dict) and isinstance(ps.get('by_mode'),dict);assert q('power','reset')['ok']
+    print('OK power telemetry IPC and CLI',flush=True)
 finally:
     if host.poll() is None:
         try:q('quit');host.wait(timeout=8)

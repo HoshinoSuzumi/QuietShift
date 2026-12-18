@@ -41,7 +41,13 @@ pub fn wake_on_activity(arm: bool) {
     }
 }
 static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-pub fn set_status(control: crate::Control, mode: crate::Mode, power: crate::Level, managed: usize) {
+pub fn set_status(
+    control: crate::Control,
+    mode: crate::Mode,
+    power: crate::Level,
+    managed: usize,
+    power_line: Option<&str>,
+) {
     let control = match control {
         crate::Control::Auto => "智能调度",
         crate::Control::Observe => "仅观察",
@@ -52,10 +58,16 @@ pub fn set_status(control: crate::Control, mode: crate::Mode, power: crate::Leve
         crate::Level::Burst => "临时加速",
         crate::Level::Original => "原计划",
     };
-    let text = format!(
+    let mut text = format!(
         "QuietShift   {control}\n{}   {power}\n已调整 {managed} 个进程",
         mode.label()
     );
+    if let Some(line) = power_line
+        && !line.is_empty()
+    {
+        text.push('\n');
+        text.push_str(line);
+    }
     if let Ok(mut status) = STATUS.lock() {
         if *status == text {
             return;
@@ -144,7 +156,9 @@ fn icon(hwnd: HWND, cmd: u32) {
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "打开 QuietShift".into()),
         );
-        n.szTip[..tip.len()].copy_from_slice(&tip);
+        let len = tip.len().min(n.szTip.len().saturating_sub(1));
+        n.szTip[..len].copy_from_slice(&tip[..len]);
+        n.szTip[len] = 0;
         Shell_NotifyIconW(cmd, &n);
     }
 }
