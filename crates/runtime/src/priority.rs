@@ -144,7 +144,7 @@ mod tests {
         let mut p = Command::new("ping.exe")
             .args(["-n", "8", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS)
             .spawn()
             .unwrap();
         let id = (
