@@ -633,3 +633,99 @@ fn randomized_rolling_churn_with_evictions_and_invariants() {
         );
     }
 }
+
+#[test]
+fn exit_at_blocks_stale_pid_reuse_after_death_while_keeping_real_children() {
+    let mut e = Engine::default();
+    // Simulate T3 Code root (36756) -> helper child (49900) exiting with dead_at=1050.
+    e.start(36756, 900, 1, Some(36756));
+    e.start(49900, 1000, 36756, None);
+    e.exit_at(49900, 1000, 1050);
+    e.check_invariants();
+
+    // Real child started before dead_at still resolves to 36756.
+    e.start(50001, 1040, 49900, None);
+    assert_eq!(e.owner(50001, 1040), Some(36756));
+    e.check_invariants();
+
+    // Unrelated process (e.g. MoNotificationUx 50048) spawned hours later after PID 49900
+    // was reused by a foreign/short-lived process must NOT inherit 36756!
+    e.start(50048, 5000, 49900, None);
+    assert_eq!(e.owner(50048, 5000), None);
+    e.check_invariants();
+
+    // Tightening dead_at also remains valid and keeps children born <= dead_at.
+    e.exit_at(49900, 1000, 1045);
+    assert_eq!(e.owner(50001, 1040), Some(36756));
+    assert_eq!(e.owner(50048, 5000), None);
+    e.check_invariants();
+}
+
+#[test]
+fn out_of_order_exit_at_detaches_tentative_stale_child_and_adopts_on_new_parent() {
+    let mut e = Engine::default();
+    e.start(100, 900, 1, Some(100));
+    e.start(200, 1000, 100, None);
+    // Child born at 3000 tentatively matches (200, 1000) before exit_at(200, 1000, 1500) arrives.
+    e.start(300, 3000, 200, None);
+    e.start(301, 3010, 300, None);
+    assert_eq!(e.owner(300, 3000), Some(100));
+    assert_eq!(e.owner(301, 3010), Some(100));
+
+    // Late exit_at proves (200, 1000) was already dead at 1500 -> detach 300 and clear subtree.
+    e.exit_at(200, 1000, 1500);
+    assert_eq!(e.owner(300, 3000), None);
+    assert_eq!(e.owner(301, 3010), None);
+    e.check_invariants();
+
+    // Now the real new parent (200, 2500) arrives at idx > 0 and must adopt 300 from pending!
+    e.start(200, 2500, 1, Some(200));
+    assert_eq!(e.owner(300, 3000), Some(200));
+    assert_eq!(e.owner(301, 3010), Some(200));
+    e.check_invariants();
+
+    // An out-of-order older intermediate parent (200, 2000) with idx=1 must NOT steal 300 from (200, 2500)
+    // and must NOT adopt pending child born after next_born (2500).
+    e.start(400, 2600, 200, None); // matches (200, 2500)
+    e.exit_at(200, 2000, 2400);
+    assert_eq!(e.owner(300, 3000), Some(200));
+    assert_eq!(e.owner(400, 2600), Some(200));
+    e.check_invariants();
+}
+
+#[test]
+fn observe_unrelated_shadows_colliding_pid_without_bloating_unseen_pids() {
+    let mut e = Engine::default();
+    // Unseen PIDs must not be inserted or retained.
+    e.observe_unrelated(9001, 1000);
+    e.observe_unrelated(9002, 2000);
+    assert!(e.is_empty());
+
+    // Tracked Agent root (100, 1000) exits within grace window [1000, 3000].
+    e.start(100, 1000, 1, Some(100));
+    e.exit_at(100, 1000, 3000);
+    assert_eq!(e.len(), 1);
+
+    // Foreign session reuses PID 100 at born=1500 (inside the grace window!).
+    e.observe_unrelated(100, 1500);
+    assert_eq!(e.len(), 2);
+    assert_eq!(e.owner(100, 1500), None);
+    e.check_invariants();
+
+    // Child born at 1600 (<= 3000 grace window, but >= foreign 1500) must NOT inherit Agent 100!
+    e.start(200, 1600, 100, None);
+    assert_eq!(e.owner(200, 1600), None);
+    e.check_invariants();
+
+    // Real earlier child born at 1200 (< foreign 1500) still resolves to Agent 100.
+    e.start(201, 1200, 100, None);
+    assert_eq!(e.owner(201, 1200), Some(100));
+    e.check_invariants();
+
+    // Later reuse of PID 100 by a new Agent in our session works normally.
+    e.start(100, 2000, 1, Some(100));
+    e.start(202, 2100, 100, None);
+    assert_eq!(e.owner(100, 2000), Some(100));
+    assert_eq!(e.owner(202, 2100), Some(100));
+    e.check_invariants();
+}

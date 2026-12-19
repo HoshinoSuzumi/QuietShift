@@ -491,7 +491,10 @@ impl Core {
                     system::checked(pid, e.row.born, false).is_none()
                         && std::io::Error::last_os_error().raw_os_error() != Some(5)
                 }) {
-                    self.book.remove(pid)
+                    self.book.remove_at(
+                        pid,
+                        Some(system::now_filetime().saturating_add(book::EXIT_GRACE_100NS)),
+                    )
                 }
             }
             Event::Lost => {

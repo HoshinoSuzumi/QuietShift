@@ -29,8 +29,19 @@ pub struct Sample {
     pub name: String,
     pub mem: usize,
 }
+pub struct Snapshot {
+    pub rows: Vec<Sample>,
+    pub foreign: Vec<(u32, u64)>,
+}
 fn ft(f: FILETIME) -> u64 {
     (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)
+}
+pub fn now_filetime() -> u64 {
+    let mut t = FILETIME::default();
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut t);
+    }
+    ft(t)
 }
 pub fn opened(pid: u32, write: bool) -> Option<Handle> {
     let h = unsafe {
@@ -129,16 +140,16 @@ pub struct Scanner {
     pub fallback: bool,
 }
 impl Scanner {
-    pub fn snapshot(&mut self, session_id: u32) -> Res<Vec<Sample>> {
+    pub fn snapshot(&mut self, session_id: u32) -> Res<Snapshot> {
         if !self.fallback {
-            if let Some(rows) = self.fast(session_id) {
-                return Ok(rows);
+            if let Some(snap) = self.fast(session_id) {
+                return Ok(snap);
             }
             self.fallback = true
         }
         self.toolhelp(session_id)
     }
-    fn fast(&mut self, sid: u32) -> Option<Vec<Sample>> {
+    fn fast(&mut self, sid: u32) -> Option<Snapshot> {
         let mut n = 0;
         loop {
             let code = unsafe {
@@ -162,6 +173,7 @@ impl Scanner {
             self.buf.resize(len, 0);
         }
         let mut rows = Vec::with_capacity(256);
+        let mut foreign = Vec::new();
         let mut off = 0;
         let me = std::process::id();
         let mut validated = false;
@@ -174,24 +186,28 @@ impl Scanner {
             }
             let p = unsafe { &*self.buf.as_ptr().byte_add(off).cast::<Spi>() };
             let pid = p.UniqueProcessId as u32;
-            if p.SessionId == sid && pid != 0 {
+            if pid != 0 {
                 // Win11 SYSTEM_PROCESS_INFORMATION offsets for creation, user, kernel and parent.
                 // Validate this ABI against the current process every snapshot and fall back to ToolHelp.
                 let ticks =
                     |i: usize| u64::from_ne_bytes(p.Reserved1[i..i + 8].try_into().unwrap());
                 let born = ticks(24);
-                if pid == me {
-                    validated = times(unsafe { GetCurrentProcess() })?.0 == born;
-                }
-                if let Some(s) = text_in(&self.buf, &p.ImageName) {
-                    rows.push(Sample {
-                        pid,
-                        parent: p.Reserved2 as u32,
-                        born,
-                        ticks: ticks(32).saturating_add(ticks(40)),
-                        name: s.to_lowercase(),
-                        mem: p.WorkingSetSize,
-                    })
+                if p.SessionId == sid {
+                    if pid == me {
+                        validated = times(unsafe { GetCurrentProcess() })?.0 == born;
+                    }
+                    if let Some(s) = text_in(&self.buf, &p.ImageName) {
+                        rows.push(Sample {
+                            pid,
+                            parent: p.Reserved2 as u32,
+                            born,
+                            ticks: ticks(32).saturating_add(ticks(40)),
+                            name: s.to_lowercase(),
+                            mem: p.WorkingSetSize,
+                        })
+                    }
+                } else if born != 0 {
+                    foreign.push((pid, born));
                 }
             }
             if p.NextEntryOffset == 0 {
@@ -199,9 +215,9 @@ impl Scanner {
             }
             off += p.NextEntryOffset as usize;
         }
-        validated.then_some(rows)
+        validated.then_some(Snapshot { rows, foreign })
     }
-    fn toolhelp(&self, sid: u32) -> Res<Vec<Sample>> {
+    fn toolhelp(&self, sid: u32) -> Res<Snapshot> {
         unsafe {
             let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if raw == INVALID_HANDLE_VALUE {
@@ -226,7 +242,10 @@ impl Scanner {
                     break;
                 }
             }
-            Ok(rows)
+            Ok(Snapshot {
+                rows,
+                foreign: Vec::new(),
+            })
         }
     }
 }
@@ -319,14 +338,15 @@ mod tests {
     fn identity() {
         let me = std::process::id();
         let mut s = Scanner::default();
-        let rows = s.snapshot(session(me).unwrap()).unwrap();
+        let rows = s.snapshot(session(me).unwrap()).unwrap().rows;
         let row = rows.iter().find(|p| p.pid == me).unwrap();
-        let slow = s.toolhelp(session(me).unwrap()).unwrap();
+        let slow = s.toolhelp(session(me).unwrap()).unwrap().rows;
         assert_eq!(
             slow.iter().find(|p| p.pid == me).unwrap().parent,
             row.parent
         );
         assert!(!s.fallback);
+        assert!(row.born <= now_filetime());
         assert!(checked(me, row.born + 1, false).is_none());
         assert!(checked(me, row.born, false).is_some());
     }

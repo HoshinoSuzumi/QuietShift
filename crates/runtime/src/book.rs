@@ -62,6 +62,7 @@ pub struct Root {
     pub born: u64,
 }
 pub type Id = (u32, u64);
+pub const EXIT_GRACE_100NS: u64 = 20_000_000;
 pub struct Entry {
     pub row: Sample,
     pub role: Role,
@@ -70,6 +71,7 @@ pub struct Entry {
     pub game: Option<String>,
     pub work: bool,
     checked_game: bool,
+    cmd_pending: bool,
     pub path: Option<PathBuf>,
     pub protected: bool,
 }
@@ -259,8 +261,46 @@ fn parse_cli(name: &str, raw: &str) -> (String, Option<String>) {
         args.get(i + 1).map(|s| normalize_arg(s)),
     )
 }
-fn cli_entry(raw: &str) -> String {
-    parse_cli("node.exe", raw).0
+fn needs_app_cmd(app: &str) -> bool {
+    matches!(app, "DeepSeek Harness" | "T3 Code")
+}
+fn needs_interpreter_cmd(name: &str) -> bool {
+    matches!(
+        name,
+        "node.exe" | "bun.exe" | "python.exe" | "py.exe" | "python3.exe"
+    )
+}
+fn is_t3_server_entry(entry: &str) -> bool {
+    (entry.contains("/server.asar/") || entry.contains("/apps/server/"))
+        && (entry.ends_with("/bin.mjs") || entry.ends_with("/bin.js"))
+}
+fn classify_app_command(app: &str, raw: &str, same_parent: bool) -> (Role, bool) {
+    let (entry, next) = parse_cli("node.exe", raw);
+    match app {
+        "DeepSeek Harness" => {
+            if entry.contains("/dsh/") && entry.ends_with("/index.js") {
+                (Role::Controller, true)
+            } else if entry.contains("/dsh/") && entry.ends_with("/runner.js") {
+                (Role::Helper, !same_parent)
+            } else {
+                (Role::App, !same_parent)
+            }
+        }
+        "T3 Code" => {
+            if entry == "acp-mcp-call"
+                || (is_t3_server_entry(&entry) && next.as_deref() == Some("acp-mcp-call"))
+            {
+                (Role::Helper, false)
+            } else if is_t3_server_entry(&entry) {
+                (Role::Controller, true)
+            } else if matches!(entry.as_str(), "-e" | "--eval") {
+                (Role::Helper, !same_parent)
+            } else {
+                (Role::App, !same_parent)
+            }
+        }
+        _ => (Role::App, !same_parent),
+    }
 }
 fn is_playwright_browser(name: &str, path: Option<&PathBuf>) -> bool {
     matches!(
@@ -397,8 +437,14 @@ impl Book {
         self.scan(c)
     }
     pub fn remove(&mut self, pid: u32) {
+        self.remove_at(pid, None)
+    }
+    pub fn remove_at(&mut self, pid: u32, dead_at: Option<u64>) {
         if let Some(e) = self.entries.remove(&pid) {
-            self.graph.exit(pid, e.row.born)
+            match dead_at {
+                Some(t) => self.graph.exit_at(pid, e.row.born, t),
+                None => self.graph.exit(pid, e.row.born),
+            }
         }
     }
     pub fn event(&mut self, pid: u32, parent: u32, c: &Config) {
@@ -406,6 +452,93 @@ impl Book {
             && let Some(row) = system::sample(pid, parent)
         {
             self.insert(row, c, 0.)
+        }
+    }
+    fn recheck_command(&mut self, pid: u32) {
+        let (born, parent, name, protected, existing_root) = {
+            let Some(e) = self.entries.get_mut(&pid) else {
+                return;
+            };
+            if !e.cmd_pending {
+                return;
+            }
+            e.cmd_pending = false;
+            (
+                e.row.born,
+                e.row.parent,
+                e.row.name.clone(),
+                e.protected,
+                e.root,
+            )
+        };
+        if protected {
+            return;
+        }
+        let Some(cmd) = system::command(pid, born).filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        if let Some(app_name) = self.rules.apps.get(&name).cloned()
+            && needs_app_cmd(&app_name)
+        {
+            let same_parent = self
+                .entries
+                .get(&parent)
+                .is_some_and(|p| p.row.name == name);
+            let (new_role, needs_root) = classify_app_command(&app_name, &cmd, same_parent);
+            if let Some(e) = self.entries.get_mut(&pid) {
+                e.role = new_role;
+            }
+            if needs_root {
+                let trusted = new_role == Role::Controller;
+                let mut matched_root = false;
+                if let Some(id) = existing_root
+                    && let Some(r) = self.roots.get_mut(&id)
+                    && r.pid == pid
+                    && r.born == born
+                {
+                    r.trusted = trusted;
+                    matched_root = true;
+                }
+                if !matched_root {
+                    self.seq += 1;
+                    let id = self.seq;
+                    self.roots.insert(
+                        id,
+                        Root {
+                            name: app_name,
+                            trusted,
+                            pid,
+                            born,
+                        },
+                    );
+                    if let Some(e) = self.entries.get_mut(&pid) {
+                        e.root = Some(id);
+                    }
+                    self.graph.start(pid, born, parent, Some(id));
+                }
+            }
+        } else if needs_interpreter_cmd(&name) {
+            let (agent_opt, is_worker) = classify_command(&self.rules, &name, &cmd);
+            if let Some(agent_name) = agent_opt {
+                self.seq += 1;
+                let id = self.seq;
+                self.roots.insert(
+                    id,
+                    Root {
+                        name: agent_name,
+                        trusted: true,
+                        pid,
+                        born,
+                    },
+                );
+                if let Some(e) = self.entries.get_mut(&pid) {
+                    e.role = Role::Controller;
+                    e.root = Some(id);
+                }
+                self.graph.start(pid, born, parent, Some(id));
+            } else if is_worker && let Some(e) = self.entries.get_mut(&pid) {
+                e.role = Role::Worker;
+            }
         }
     }
     fn insert(&mut self, row: Sample, c: &Config, period: f32) {
@@ -417,6 +550,9 @@ impl Book {
                 e.cpu = (row.ticks.saturating_sub(e.row.ticks) as f32 / period).min(100.);
                 e.row = row
             }
+            if e.cmd_pending {
+                self.recheck_command(pid);
+            }
             return;
         }
         self.remove(pid);
@@ -425,6 +561,7 @@ impl Book {
         let protected = hard_protect(name) || matches(&c.protected, name, &path);
         let mut role = Role::Helper;
         let mut agent = None;
+        let mut cmd_pending = false;
         if !protected {
             if matches(&c.agents, name, &path) {
                 agent = Some(name.trim_end_matches(".exe").into());
@@ -433,32 +570,32 @@ impl Book {
                 agent = Some(a.clone());
                 role = Role::Controller
             } else if let Some(a) = self.rules.apps.get(name) {
-                role = Role::App;
-                let dsh_entry = if name == "deepseek harness.exe" {
-                    system::command(pid, row.born).map(|cmd| cli_entry(&cmd))
-                } else {
-                    None
-                };
                 let same_parent = self
                     .entries
                     .get(&row.parent)
                     .is_some_and(|p| p.row.name == *name);
-                if dsh_entry
-                    .as_deref()
-                    .is_some_and(|e| e.contains("/dsh/") && e.ends_with("/index.js"))
-                {
-                    role = Role::Controller;
-                    agent = Some(a.clone());
-                } else if dsh_entry
-                    .as_deref()
-                    .is_some_and(|e| e.contains("/dsh/") && e.ends_with("/runner.js"))
-                {
-                    role = Role::Helper;
-                    if !same_parent {
-                        agent = Some(a.clone());
+                if needs_app_cmd(a) {
+                    match system::command(pid, row.born).filter(|s| !s.trim().is_empty()) {
+                        Some(cmd) => {
+                            let (r, needs_root) = classify_app_command(a, &cmd, same_parent);
+                            role = r;
+                            if needs_root {
+                                agent = Some(a.clone());
+                            }
+                        }
+                        None => {
+                            cmd_pending = true;
+                            role = Role::App;
+                            if !same_parent {
+                                agent = Some(a.clone());
+                            }
+                        }
                     }
-                } else if !same_parent {
-                    agent = Some(a.clone())
+                } else {
+                    role = Role::App;
+                    if !same_parent {
+                        agent = Some(a.clone())
+                    }
                 }
             } else if name == "language_server_windows_x64.exe"
                 && path
@@ -471,17 +608,20 @@ impl Book {
                 || is_playwright_browser(name, path.as_ref())
             {
                 role = Role::Worker
-            } else if matches!(
-                name.as_str(),
-                "node.exe" | "bun.exe" | "python.exe" | "py.exe" | "python3.exe"
-            ) && let Some(line) = system::command(pid, row.born)
-            {
-                let (a, job) = classify_command(&self.rules, name, &line);
-                if a.is_some() {
-                    role = Role::Controller;
-                    agent = a
-                } else if job {
-                    role = Role::Worker
+            } else if needs_interpreter_cmd(name) {
+                match system::command(pid, row.born).filter(|s| !s.trim().is_empty()) {
+                    Some(line) => {
+                        let (a, job) = classify_command(&self.rules, name, &line);
+                        if a.is_some() {
+                            role = Role::Controller;
+                            agent = a
+                        } else if job {
+                            role = Role::Worker
+                        }
+                    }
+                    None => {
+                        cmd_pending = true;
+                    }
                 }
             }
         } else {
@@ -521,13 +661,15 @@ impl Book {
                 game,
                 work,
                 checked_game: false,
+                cmd_pending,
                 path,
                 protected,
             },
         );
     }
     pub fn scan(&mut self, c: &Config) -> Res<()> {
-        let mut rows = self.scanner.snapshot(self.sid)?;
+        let system::Snapshot { mut rows, foreign } = self.scanner.snapshot(self.sid)?;
+        let dead_at = system::now_filetime().saturating_add(EXIT_GRACE_100NS);
         let (idle, total) = system::cpu_ticks();
         let now = Instant::now();
         let mut period = 0.;
@@ -552,7 +694,10 @@ impl Book {
             .copied()
             .collect();
         for p in gone {
-            self.remove(p)
+            self.remove_at(p, Some(dead_at))
+        }
+        for (pid, born) in foreign {
+            self.graph.observe_unrelated(pid, born);
         }
         rows.sort_unstable_by_key(|s| s.born);
         for s in rows {
@@ -697,7 +842,12 @@ impl Book {
                 let mut p = e;
                 let mut level = 0;
                 while let Some(parent) = self.entries.get(&p.row.parent) {
-                    if parent.root != e.root || level >= 12 || p.row.pid == root.pid {
+                    if parent.root != e.root
+                        || level >= 12
+                        || p.row.pid == root.pid
+                        || parent.row.born > p.row.born
+                        || parent.row.pid == p.row.pid
+                    {
                         break;
                     }
                     level += 1;
@@ -956,14 +1106,112 @@ mod tests {
         assert!(!classify_command(&c, "bun.exe", r#"bun run "C:\a b\mcp.ts""#).1);
 
         // DeepSeek Harness entrypoints
-        let dsh_host = cli_entry(
-            r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" --expose-internals "C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\index.js" foo"#,
+        assert_eq!(
+            classify_app_command(
+                "DeepSeek Harness",
+                r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" --expose-internals "C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\index.js" foo"#,
+                true,
+            ),
+            (Role::Controller, true)
         );
-        assert!(dsh_host.contains("/dsh/") && dsh_host.ends_with("/index.js"));
-        let dsh_runner = cli_entry(
-            r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" "C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-subprocess-local\lib\runner.js" -- "C:\dsh-cua-windows.exe""#,
+        assert_eq!(
+            classify_app_command(
+                "DeepSeek Harness",
+                r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" "C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-subprocess-local\lib\runner.js" -- "C:\dsh-cua-windows.exe""#,
+                true,
+            ),
+            (Role::Helper, false)
         );
-        assert!(dsh_runner.contains("/dsh/") && dsh_runner.ends_with("/runner.js"));
+        assert_eq!(
+            classify_app_command(
+                "DeepSeek Harness",
+                r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" "C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-subprocess-local\lib\runner.js" -- "C:\dsh-cua-windows.exe""#,
+                false,
+            ),
+            (Role::Helper, true)
+        );
+        assert_eq!(
+            classify_app_command(
+                "DeepSeek Harness",
+                r#""C:\Users\timothy\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" --updated"#,
+                false,
+            ),
+            (Role::App, true)
+        );
+
+        // T3 Code entrypoints (GUI, renderer/gpu, server daemon, ASR eval worker, acp-mcp-call)
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" "#,
+                false,
+            ),
+            (Role::App, true)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" --type=renderer --user-data-dir="C:\Users\timothy\AppData\Roaming\t3code-v2""#,
+                true,
+            ),
+            (Role::App, false)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" --type=gpu-process --user-data-dir="C:\Users\timothy\AppData\Roaming\t3code-v2""#,
+                true,
+            ),
+            (Role::App, false)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" --require C:\Users\timothy\AppData\Local\Programs\t3code\resources\app.asar\apps\desktop\dist-electron\compileCache.cjs C:\Users\timothy\AppData\Local\Programs\t3code\resources\server.asar\apps\server\dist\bin.mjs --bootstrap-fd 3"#,
+                true,
+            ),
+            (Role::Controller, true)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Program Files\t3code\T3 Code.exe" "C:\Program Files\t3code\resources\apps\server\dist\bin.mjs" --port 3773"#,
+                true,
+            ),
+            (Role::Controller, true)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" "C:\Users\timothy\AppData\Local\Programs\t3code\resources\server.asar\apps\server\dist\bin.mjs" status"#,
+                false,
+            ),
+            (Role::Controller, true)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" --input-type=module -e "const baseUrl = \"file:///.../transcribe-cpp\";""#,
+                true,
+            ),
+            (Role::Helper, false)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" "C:\Users\timothy\AppData\Local\Programs\t3code\resources\server.asar\apps\server\dist\bin.mjs" acp-mcp-call orchestrator_capabilities '{}'"#,
+                false,
+            ),
+            (Role::Helper, false)
+        );
+        assert_eq!(
+            classify_app_command(
+                "T3 Code",
+                r#""C:\Users\timothy\AppData\Local\Programs\t3code\T3 Code (Beta).exe" acp-mcp-call orchestrator_capabilities '{}'"#,
+                false,
+            ),
+            (Role::Helper, false)
+        );
 
         // Playwright browser detection
         let pw_chrome = PathBuf::from(
@@ -980,6 +1228,9 @@ mod tests {
             "turbo.exe",
             "tsgo.exe",
             "biome.exe",
+            "clippy-driver.exe",
+            "cargo-clippy.exe",
+            "rust-lld.exe",
         ] {
             assert!(
                 c.workers.contains(expected),

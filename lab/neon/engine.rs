@@ -152,6 +152,7 @@ struct ProcNode {
     ppid: u32,
     wait_ppid: u32,
     wait_born: u64,
+    dead_at: Option<u64>,
     explicit_root: Option<u32>,
     owner: Option<u32>,
     // Intrusive tree links
@@ -241,6 +242,7 @@ impl Engine {
             ppid,
             wait_ppid: ppid,
             wait_born: born,
+            dead_at: None,
             explicit_root: root,
             owner: root,
             parent: None,
@@ -284,11 +286,43 @@ impl Engine {
     /// Handles late exits for reused PIDs, duplicate exits, and out-of-order exits
     /// arriving before `start`. Preserves attribution for live descendants.
     pub fn exit(&mut self, pid: u32, born: u64) {
+        self.exit_inner(pid, born, None);
+    }
+
+    /// Records a process exit with an upper-bound exit timestamp (`dead_at`, same domain
+    /// as `born`), preventing later PID reuse from matching this tombstone.
+    pub fn exit_at(&mut self, pid: u32, born: u64, dead_at: u64) {
+        self.exit_inner(pid, born, Some(dead_at.max(born)));
+    }
+
+    /// Inserts an immediately exited unrelated barrier when another session reuses a
+    /// PID that this engine already tracks, shadowing stale tombstones without retaining
+    /// unseen foreign processes.
+    pub fn observe_unrelated(&mut self, pid: u32, born: u64) {
+        if !self.by_pid.contains_key(&pid) || self.index.contains_key(&ProcKey { pid, born }) {
+            return;
+        }
+        self.start(pid, born, 0, None);
+        self.exit(pid, born);
+    }
+
+    fn exit_inner(&mut self, pid: u32, born: u64, dead_at: Option<u64>) {
         let key = ProcKey { pid, born };
 
         if let Some(&id) = self.index.get(&key) {
+            let mut changed = false;
             if !self.node(id).is_exited() {
                 self.mark_exited(id);
+                changed = true;
+            }
+            if let Some(dead) = dead_at
+                && self.node(id).dead_at.is_none_or(|old| dead < old)
+            {
+                self.node_mut(id).dead_at = Some(dead);
+                self.detach_children_born_after(id, dead);
+                changed = true;
+            }
+            if changed {
                 self.maybe_evict_tombstones();
             }
             return;
@@ -300,6 +334,7 @@ impl Engine {
             ppid: 0,
             wait_ppid: 0,
             wait_born: born,
+            dead_at,
             explicit_root: None,
             owner: None,
             parent: None,
@@ -523,7 +558,8 @@ impl Engine {
         let parent_id = self
             .by_pid
             .get(&wait_ppid)
-            .and_then(|hist| hist.find_le(wait_born));
+            .and_then(|hist| hist.find_le(wait_born))
+            .filter(|&p_id| self.node(p_id).dead_at.is_none_or(|dead| wait_born <= dead));
 
         if let Some(p_id) = parent_id {
             if !self.would_create_cycle(id, p_id) {
@@ -538,30 +574,67 @@ impl Engine {
         }
     }
 
+    fn detach_children_born_after(&mut self, parent_id: NodeId, dead: u64) {
+        let mut cur = self.node(parent_id).first_child;
+        while let Some(c_id) = cur {
+            let next = self.node(c_id).next_sibling;
+            let (c_wait_ppid, c_wait_born, is_root, has_owner) = {
+                let c = self.node(c_id);
+                (
+                    c.wait_ppid,
+                    c.wait_born,
+                    c.explicit_root.is_some(),
+                    c.owner.is_some(),
+                )
+            };
+            if c_wait_born > dead {
+                self.detach_from_parent(c_id);
+                self.add_to_pending(c_id, c_wait_ppid);
+                if !is_root && has_owner {
+                    self.node_mut(c_id).owner = None;
+                    self.propagate_from(c_id);
+                }
+            }
+            cur = next;
+        }
+    }
+
     /// Adopts children that belong to newly inserted `(pid, born)` at sorted index `idx`.
     fn adopt_children(&mut self, new_id: NodeId, pid: u32, born: u64, idx: usize) {
         let new_owner = self.node(new_id).owner;
+        let new_dead = self.node(new_id).dead_at;
+        let next_born = {
+            let hist = &self.by_pid[&pid];
+            if idx + 1 < hist.len() {
+                Some(hist.get(idx + 1).0)
+            } else {
+                None
+            }
+        };
 
-        if idx == 0 {
-            // No older instance of `pid`: steal eligible orphans from `pending[pid]`.
-            let mut cur = self.pending.get(&pid).copied();
-            while let Some(c_id) = cur {
-                let next = self.node(c_id).pend_next;
-                let c_wait_born = self.node(c_id).wait_born;
-                if c_wait_born >= born && !self.would_create_cycle(c_id, new_id) {
-                    self.remove_from_pending(c_id);
-                    self.attach_child(new_id, c_id);
-                    if self.node(c_id).explicit_root.is_none() {
-                        let old_owner = self.node(c_id).owner;
-                        if old_owner != new_owner {
-                            self.node_mut(c_id).owner = new_owner;
-                            self.propagate_from(c_id);
-                        }
+        let mut cur = self.pending.get(&pid).copied();
+        while let Some(c_id) = cur {
+            let next = self.node(c_id).pend_next;
+            let c_wait_born = self.node(c_id).wait_born;
+            if c_wait_born >= born
+                && next_born.is_none_or(|nb| c_wait_born < nb)
+                && new_dead.is_none_or(|d| c_wait_born <= d)
+                && !self.would_create_cycle(c_id, new_id)
+            {
+                self.remove_from_pending(c_id);
+                self.attach_child(new_id, c_id);
+                if self.node(c_id).explicit_root.is_none() {
+                    let old_owner = self.node(c_id).owner;
+                    if old_owner != new_owner {
+                        self.node_mut(c_id).owner = new_owner;
+                        self.propagate_from(c_id);
                     }
                 }
-                cur = next;
             }
-        } else {
+            cur = next;
+        }
+
+        if idx > 0 {
             // Immediate predecessor in `by_pid[pid]` may hold children with `wait_born >= born`.
             let prev_id = self.by_pid[&pid].get(idx - 1).1;
             let mut cur = self.node(prev_id).first_child;
@@ -571,16 +644,27 @@ impl Engine {
                     let c = self.node(c_id);
                     (c.wait_ppid, c.wait_born)
                 };
-                if c_wait_ppid == pid
-                    && c_wait_born >= born
-                    && !self.would_create_cycle(c_id, new_id)
-                {
-                    self.detach_from_parent(c_id);
-                    self.attach_child(new_id, c_id);
-                    if self.node(c_id).explicit_root.is_none() {
-                        let old_owner = self.node(c_id).owner;
-                        if old_owner != new_owner {
-                            self.node_mut(c_id).owner = new_owner;
+                if c_wait_ppid == pid && c_wait_born >= born {
+                    if next_born.is_none_or(|nb| c_wait_born < nb)
+                        && new_dead.is_none_or(|d| c_wait_born <= d)
+                        && !self.would_create_cycle(c_id, new_id)
+                    {
+                        self.detach_from_parent(c_id);
+                        self.attach_child(new_id, c_id);
+                        if self.node(c_id).explicit_root.is_none() {
+                            let old_owner = self.node(c_id).owner;
+                            if old_owner != new_owner {
+                                self.node_mut(c_id).owner = new_owner;
+                                self.propagate_from(c_id);
+                            }
+                        }
+                    } else {
+                        self.detach_from_parent(c_id);
+                        self.add_to_pending(c_id, pid);
+                        if self.node(c_id).explicit_root.is_none()
+                            && self.node(c_id).owner.is_some()
+                        {
+                            self.node_mut(c_id).owner = None;
                             self.propagate_from(c_id);
                         }
                     }
@@ -958,6 +1042,10 @@ impl Engine {
                     live += 1;
                     assert!(!n.in_exit_list());
                 }
+                if let Some(d) = n.dead_at {
+                    assert!(n.is_exited());
+                    assert!(d >= n.key.born);
+                }
                 if let Some(r) = n.explicit_root {
                     assert_eq!(n.owner, Some(r));
                     assert!(n.parent.is_none());
@@ -969,6 +1057,7 @@ impl Engine {
                         assert_eq!(n.owner, self.node(p).owner);
                     }
                     assert!(self.node(p).key.born <= n.wait_born);
+                    assert!(self.node(p).dead_at.is_none_or(|d| n.wait_born <= d));
                     assert!(n.wait_born <= n.key.born);
                 }
             }

@@ -77,7 +77,10 @@
     "clang-tidy.exe",
     "mold.exe",
     "sccache.exe",
-    "cargo-nextest.exe"
+    "cargo-nextest.exe",
+    "clippy-driver.exe",
+    "cargo-clippy.exe",
+    "rust-lld.exe"
   ],
   "production": [
     "blender.exe",
