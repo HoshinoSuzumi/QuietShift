@@ -76,6 +76,8 @@ Type: files; Name: "{app}\state\last-error.txt"
 Type: files; Name: "{app}\state\panel-error.txt"
 Type: files; Name: "{app}\state\power.json"
 Type: files; Name: "{app}\state\managed.json"
+Type: files; Name: "{app}\state\history.json"
+Type: files; Name: "{app}\state\stats.json"
 Type: dirifempty; Name: "{app}\state"
 Type: dirifempty; Name: "{app}"
 

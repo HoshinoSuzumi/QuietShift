@@ -77,21 +77,21 @@ fn stationary_hover() {
 
 fn fixture() -> Value {
     let events = [
-        ("08:30:30","电源","临时加速","允许处理器睿频"),
-        ("08:30:25","电源","开启挂机节能","停用睿频，保持在线"),
-        ("08:29:45","Agent","批准加速申请","有效期 120 秒"),
-        ("08:29:30","场景","离开挂机","已空闲 10 分钟"),
-        ("08:29:14","优先级","恢复正常","node.exe   PID 22712"),
-        ("08:29:14","场景","日常使用","正在使用桌面"),
-        ("08:28:55","优先级","调低一级","node.exe   PID 22712"),
-        ("08:28:55","场景","游戏优先","正在运行 starrail"),
-        ("08:28:41","优先级","恢复正常","rustc.exe   PID 30286"),
-        ("08:28:41","场景","日常使用","正在使用桌面"),
-        ("08:28:24","场景","专注工作","手动选择"),
-        ("08:28:06","电源","恢复原计划","使用原有电源设置"),
-        ("08:28:05","异常","操作失败","更新检查失败，无法连接到发布源。请检查本地目录是否可用，或确认更新地址和网络连接后重试。"),
-        ("08:27:56","系统","调度核心已启动","普通监听"),
-    ].map(|(time,kind,title,detail)|json!({"time":time,"kind":kind,"title":title,"detail":detail}));
+        ("12-18 08:30:30","12-18 08:30","电源","临时加速","允许处理器睿频"),
+        ("08:30:25","08:30:25","电源","开启挂机节能","停用睿频，保持在线"),
+        ("08:29:45","08:29:45","Agent","批准加速申请","有效期 120 秒"),
+        ("08:29:30","08:29:30","场景","离开挂机","已空闲 10 分钟"),
+        ("08:29:14","08:29:14","优先级","恢复正常","node.exe   PID 22712"),
+        ("08:29:14","08:29:14","场景","日常使用","正在使用桌面"),
+        ("08:28:55","08:28:55","优先级","调低一级","node.exe   PID 22712"),
+        ("08:28:55","08:28:55","场景","游戏优先","正在运行 starrail"),
+        ("08:28:41","08:28:41","优先级","恢复正常","rustc.exe   PID 30286"),
+        ("08:28:41","08:28:41","场景","日常使用","正在使用桌面"),
+        ("08:28:24","08:28:24","场景","专注工作","手动选择"),
+        ("08:28:06","08:28:06","电源","恢复原计划","使用原有电源设置"),
+        ("08:28:05","08:28:05","异常","操作失败","更新检查失败，无法连接到发布源。请检查本地目录是否可用，或确认更新地址和网络连接后重试。"),
+        ("08:27:56","08:27:56","系统","调度核心已启动","普通监听"),
+    ].map(|(time,short_time,kind,title,detail)|json!({"time":time,"short_time":short_time,"kind":kind,"title":title,"detail":detail}));
     let mut processes = vec![];
     for (group, name, workers, load) in [
         ("Antigravity", "antigravity.exe", 1, 1.8),
@@ -121,6 +121,84 @@ fn fixture() -> Value {
         "update":"已是最新版本","update_state":"up_to_date","update_checked":"08:30:00","previous":"0.1.0-rc.1+3"});
     s["events"] = json!(events);
     s["agent_rows"] = json!(processes);
+    let today_range = json!({
+        "days": 1,
+        "eco_seconds": 2580,
+        "burst_seconds": 180,
+        "cpu_avg_w": 22.8,
+        "gpu_avg_w": 17.5,
+        "avg_w": 40.3,
+        "cpu_peak_w": 68.4,
+        "gpu_peak_w": 112.0,
+        "peak_w": 174.5,
+        "cpu_wh": 26.980,
+        "gpu_wh": 20.708,
+        "total_wh": 47.688,
+        "sample_seconds": 4260,
+        "by_level": {
+            "original": { "seconds": 1500, "avg_w": 51.0, "cpu_avg_w": 32.0, "gpu_avg_w": 19.0, "wh": 21.250, "cpu_wh": 13.333, "gpu_wh": 7.917 },
+            "eco": { "seconds": 2580, "avg_w": 29.5, "cpu_avg_w": 13.0, "gpu_avg_w": 16.5, "wh": 21.142, "cpu_wh": 9.317, "gpu_wh": 11.825 },
+            "burst": { "seconds": 180, "avg_w": 105.9, "cpu_avg_w": 86.6, "gpu_avg_w": 19.3, "wh": 5.296, "cpu_wh": 4.330, "gpu_wh": 0.966 }
+        },
+        "by_mode": {
+            "daily": { "seconds": 1200, "avg_w": 48.0, "cpu_avg_w": 29.5, "gpu_avg_w": 18.5, "wh": 16.000, "cpu_wh": 9.833, "gpu_wh": 6.167 },
+            "away": { "seconds": 2760, "avg_w": 34.5, "cpu_avg_w": 17.8, "gpu_avg_w": 16.7, "wh": 26.438, "cpu_wh": 13.647, "gpu_wh": 12.791 },
+            "work": { "seconds": 180, "avg_w": 52.0, "cpu_avg_w": 34.0, "gpu_avg_w": 18.0, "wh": 2.600, "cpu_wh": 1.700, "gpu_wh": 0.900 },
+            "game": { "seconds": 120, "avg_w": 79.5, "cpu_avg_w": 54.0, "gpu_avg_w": 25.5, "wh": 2.650, "cpu_wh": 1.800, "gpu_wh": 0.850 }
+        }
+    });
+    let week_range = json!({
+        "days": 5,
+        "eco_seconds": 93600,
+        "burst_seconds": 3600,
+        "cpu_avg_w": 20.4,
+        "gpu_avg_w": 16.2,
+        "avg_w": 36.6,
+        "cpu_peak_w": 82.0,
+        "gpu_peak_w": 145.0,
+        "peak_w": 210.0,
+        "cpu_wh": 180.0,
+        "gpu_wh": 140.0,
+        "total_wh": 320.0,
+        "sample_seconds": 120000,
+        "by_level": {
+            "original": { "seconds": 22800, "avg_w": 49.0, "cpu_avg_w": 30.0, "gpu_avg_w": 19.0, "wh": 120.0, "cpu_wh": 70.0, "gpu_wh": 50.0 },
+            "eco": { "seconds": 93600, "avg_w": 25.0, "cpu_avg_w": 11.0, "gpu_avg_w": 14.0, "wh": 160.0, "cpu_wh": 80.0, "gpu_wh": 80.0 },
+            "burst": { "seconds": 3600, "avg_w": 95.0, "cpu_avg_w": 75.0, "gpu_avg_w": 20.0, "wh": 40.0, "cpu_wh": 30.0, "gpu_wh": 10.0 }
+        },
+        "by_mode": {
+            "daily": { "seconds": 18000, "avg_w": 46.0, "cpu_avg_w": 28.0, "gpu_avg_w": 18.0, "wh": 100.0, "cpu_wh": 60.0, "gpu_wh": 40.0 },
+            "away": { "seconds": 97200, "avg_w": 28.0, "cpu_avg_w": 13.0, "gpu_avg_w": 15.0, "wh": 190.0, "cpu_wh": 100.0, "gpu_wh": 90.0 },
+            "work": { "seconds": 2400, "avg_w": 50.0, "cpu_avg_w": 32.0, "gpu_avg_w": 18.0, "wh": 15.0, "cpu_wh": 10.0, "gpu_wh": 5.0 },
+            "game": { "seconds": 2400, "avg_w": 85.0, "cpu_avg_w": 55.0, "gpu_avg_w": 30.0, "wh": 15.0, "cpu_wh": 10.0, "gpu_wh": 5.0 }
+        }
+    });
+    let month_range = json!({
+        "days": 18,
+        "eco_seconds": 345600,
+        "burst_seconds": 10800,
+        "cpu_avg_w": 19.5,
+        "gpu_avg_w": 15.5,
+        "avg_w": 35.0,
+        "cpu_peak_w": 90.0,
+        "gpu_peak_w": 160.0,
+        "peak_w": 240.0,
+        "cpu_wh": 700.0,
+        "gpu_wh": 550.0,
+        "total_wh": 1250.0,
+        "sample_seconds": 450000,
+        "by_level": {
+            "original": { "seconds": 93600, "avg_w": 47.0, "cpu_avg_w": 29.0, "gpu_avg_w": 18.0, "wh": 500.0, "cpu_wh": 300.0, "gpu_wh": 200.0 },
+            "eco": { "seconds": 345600, "avg_w": 24.0, "cpu_avg_w": 10.5, "gpu_avg_w": 13.5, "wh": 620.0, "cpu_wh": 320.0, "gpu_wh": 300.0 },
+            "burst": { "seconds": 10800, "avg_w": 92.0, "cpu_avg_w": 72.0, "gpu_avg_w": 20.0, "wh": 130.0, "cpu_wh": 80.0, "gpu_wh": 50.0 }
+        },
+        "by_mode": {
+            "daily": { "seconds": 70000, "avg_w": 44.0, "cpu_avg_w": 27.0, "gpu_avg_w": 17.0, "wh": 400.0, "cpu_wh": 220.0, "gpu_wh": 180.0 },
+            "away": { "seconds": 356400, "avg_w": 26.0, "cpu_avg_w": 12.0, "gpu_avg_w": 14.0, "wh": 700.0, "cpu_wh": 380.0, "gpu_wh": 320.0 },
+            "work": { "seconds": 12000, "avg_w": 48.0, "cpu_avg_w": 30.0, "gpu_avg_w": 18.0, "wh": 70.0, "cpu_wh": 50.0, "gpu_wh": 20.0 },
+            "game": { "seconds": 11600, "avg_w": 82.0, "cpu_avg_w": 52.0, "gpu_avg_w": 30.0, "wh": 80.0, "cpu_wh": 50.0, "gpu_wh": 30.0 }
+        }
+    });
     s["power_stats"] = json!({
         "available": true,
         "cpu_w": 34.2,
@@ -139,18 +217,15 @@ fn fixture() -> Value {
         "cpu_source": "Windows EMI",
         "gpu_source": "NVIDIA NVML",
         "gpu_name": "NVIDIA GeForce RTX 3060",
-        "by_level": {
-            "original": { "seconds": 1500, "avg_w": 51.0, "cpu_avg_w": 32.0, "gpu_avg_w": 19.0, "wh": 21.250, "cpu_wh": 13.333, "gpu_wh": 7.917 },
-            "eco": { "seconds": 2580, "avg_w": 29.5, "cpu_avg_w": 13.0, "gpu_avg_w": 16.5, "wh": 21.142, "cpu_wh": 9.317, "gpu_wh": 11.825 },
-            "burst": { "seconds": 180, "avg_w": 105.9, "cpu_avg_w": 86.6, "gpu_avg_w": 19.3, "wh": 5.296, "cpu_wh": 4.330, "gpu_wh": 0.966 }
-        },
-        "by_mode": {
-            "daily": { "seconds": 1200, "avg_w": 48.0, "cpu_avg_w": 29.5, "gpu_avg_w": 18.5, "wh": 16.000, "cpu_wh": 9.833, "gpu_wh": 6.167 },
-            "away": { "seconds": 2760, "avg_w": 34.5, "cpu_avg_w": 17.8, "gpu_avg_w": 16.7, "wh": 26.438, "cpu_wh": 13.647, "gpu_wh": 12.791 },
-            "work": { "seconds": 180, "avg_w": 52.0, "cpu_avg_w": 34.0, "gpu_avg_w": 18.0, "wh": 2.600, "cpu_wh": 1.700, "gpu_wh": 0.900 },
-            "game": { "seconds": 120, "avg_w": 79.5, "cpu_avg_w": 54.0, "gpu_avg_w": 25.5, "wh": 2.650, "cpu_wh": 1.800, "gpu_wh": 0.850 }
-        },
-        "recent_w": [28.4, 29.1, 30.2, 41.5, 58.0, 62.3, 55.1, 48.9, 44.0, 46.2, 51.4, 53.8, 50.1, 49.0, 51.8, 52.2]
+        "by_level": today_range["by_level"],
+        "by_mode": today_range["by_mode"],
+        "recent_w": [28.4, 29.1, 30.2, 41.5, 58.0, 62.3, 55.1, 48.9, 44.0, 46.2, 51.4, 53.8, 50.1, 49.0, 51.8, 52.2],
+        "retention_days": 30,
+        "ranges": {
+            "today": today_range,
+            "7d": week_range,
+            "30d": month_range,
+        }
     });
     s
 }
@@ -198,13 +273,53 @@ fn views_and_filters() {
     assert_eq!(app.get_power_mode_rows().row_count(), 4);
     assert!(app.get_power_eco_note().contains("21.5 W"));
     assert!(app.get_power_eco_note().contains("19.0 W"));
+
+    // Multi-range switching updates aggregates while keeping live wattage unchanged.
+    app.set_stats_range("7d".into());
+    render_stats(&app, &s);
+    assert_eq!(app.get_power_total(), "52.2 W");
+    assert_eq!(app.get_energy_brief(), "能耗 320.0 Wh");
+    assert!(app.get_automatic().contains("1 天 2 时"));
+    assert!(app.get_boost_time().contains("1 小时 0 分"));
+    assert!(app.get_power_eco_note().contains("24.0 W"));
+    assert_eq!(
+        app.get_power_level_rows().row_data(1).unwrap().duration,
+        "1 天 2 时"
+    );
+
+    app.set_stats_range("30d".into());
+    render_stats(&app, &s);
+    assert_eq!(app.get_power_total(), "52.2 W");
+    assert_eq!(app.get_energy_brief(), "能耗 1.25 kWh");
+    assert!(app.get_automatic().contains("4 天"));
+    assert!(app.get_power_eco_note().contains("23.0 W"));
+
+    app.set_stats_range("today".into());
+    render_stats(&app, &s);
+    assert_eq!(app.get_energy_brief(), "能耗 47.7 Wh");
+
+    // Cross-day short_time is preserved on recent_activity and full time on activity/matches.
+    assert_eq!(
+        app.get_recent_activity().row_data(0).unwrap().short_time,
+        "12-18 08:30"
+    );
+    assert_eq!(
+        app.get_activity().row_data(0).unwrap().time,
+        "12-18 08:30:30"
+    );
+    app.set_query("12-18".into());
+    filter_activity(&app);
+    assert_eq!(app.get_matches().row_count(), 1);
+    app.set_query("".into());
+    filter_activity(&app);
+
     s["pending"] = json!("0.1.1+5");
     s["update_state"] = json!("ready");
     render(&app, &s, false, &mut samples);
     assert_eq!(app.get_pending(), "v0.1.1+5");
     assert_eq!(app.get_update_state(), "ready");
     app.set_page(3);
-    app.set_tab(1);
+    app.set_tab(2);
     assert_eq!(paint(&win).width(), 1024);
     s.as_object_mut().unwrap().remove("pending");
     s["update_state"] = json!("up_to_date");
@@ -219,8 +334,8 @@ fn views_and_filters() {
             (1, 0, "process"),
             (2, 0, "rules"),
             (3, 0, "settings"),
-            (3, 1, "update"),
-            (3, 2, "mcp"),
+            (3, 1, "mcp"),
+            (3, 2, "update"),
             (3, 3, "about"),
             (5, 0, "history"),
             (6, 0, "power"),
@@ -291,7 +406,7 @@ fn navigation_and_live_history() {
     paint(&win);
 
     // Check both the overview and full table. New entries must not reset hover.
-    for (page, x, y) in [(0, 743, 445), (5, 319, 197)] {
+    for (page, x, y) in [(0, 860, 445), (5, 319, 197)] {
         assert_eq!(app.get_page(), page);
         pointer(&win, 0, 0);
         let sample = || paint(&win).as_slice()[y * 1024 + x];
@@ -358,8 +473,8 @@ fn navigation_and_live_history() {
     assert_eq!(app.get_page(), 3);
     click(&win, 510, 91);
     assert_eq!(app.get_tab(), 3);
-    click(&win, 946, 184);
-    assert_eq!(app.get_tab(), 1);
+    click(&win, 558, 336);
+    assert_eq!(app.get_tab(), 2);
     app.set_page(0);
     paint(&win);
     click(&win, 700, 295);

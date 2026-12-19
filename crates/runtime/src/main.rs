@@ -9,6 +9,7 @@ mod media;
 mod policy;
 mod power;
 mod priority;
+mod stats;
 mod system;
 mod telemetry;
 mod update;
@@ -19,6 +20,7 @@ use priority::Priority;
 use qs_common::*;
 use qs_watch::Event;
 use serde_json::{Value, json};
+use stats::StatsLedger;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -28,6 +30,7 @@ use std::{
 };
 use telemetry::Telemetry;
 use update::Updater;
+const PERSIST_INTERVAL: Duration = Duration::from_secs(60);
 const BUILTIN_FEED: &str = "https://github.com/HoshinoSuzumi/QuietShift/releases/latest/download";
 fn discovered_feed() -> Option<String> {
     if let Some(folder) = base().parent() {
@@ -80,8 +83,9 @@ struct Core {
     backoff: Option<Instant>,
     last_ui: Option<Instant>,
     since: Instant,
-    counts: [u64; 3],
+    stats: StatsLedger,
     last_account: Instant,
+    last_persist: Instant,
     telemetry: Telemetry,
 }
 impl Core {
@@ -114,6 +118,12 @@ impl Core {
             cfg
         };
         let now = Instant::now();
+        let (now_ts, today, _) = system::local_stamp();
+        let (history, history_notice) =
+            journal::Journal::load(&data().join("history.json"), now_ts);
+        let (stats, stats_notice) = StatsLedger::load(&data().join("stats.json"), &today);
+        let mut update = Updater::new();
+        update.checked_at = stats.last_update_check_display(&today);
         let mut c = Self {
             config,
             policy: Default::default(),
@@ -121,12 +131,12 @@ impl Core {
             priority: Priority::recover()?,
             power: Default::default(),
             plan: Default::default(),
-            history: Default::default(),
+            history,
             error: String::new(),
             locked: system::locked().unwrap_or(false),
             leases: Default::default(),
             pause: None,
-            update: Updater::new(),
+            update,
             tx,
             exit: None,
             etw,
@@ -137,10 +147,17 @@ impl Core {
             backoff: None,
             last_ui: None,
             since: now,
-            counts: [0; 3],
+            stats,
             last_account: now,
+            last_persist: now,
             telemetry: Telemetry::new(),
         };
+        if let Some(msg) = history_notice {
+            c.history.record("系统", "历史记录已重置", &msg);
+        }
+        if let Some(msg) = stats_notice {
+            c.history.record("系统", "统计数据已重置", &msg);
+        }
         c.history.record(
             "系统",
             "调度核心已启动",
@@ -169,6 +186,17 @@ impl Core {
             String::new()
         }
     }
+    fn flush_persisted(&mut self, force: bool) {
+        if !force && self.last_persist.elapsed() < PERSIST_INTERVAL {
+            return;
+        }
+        let (now_ts, today, _) = system::local_stamp();
+        self.history.prune(now_ts);
+        self.stats.prune(&today);
+        let _ = self.history.save(&data().join("history.json"));
+        let _ = self.stats.save(&data().join("stats.json"));
+        self.last_persist = Instant::now();
+    }
     fn fail(&mut self, e: String) {
         self.history.record("异常", "操作失败", &e);
         self.error = e;
@@ -178,11 +206,17 @@ impl Core {
     }
     fn tick(&mut self, scan: bool) {
         let now = Instant::now();
-        self.counts[self.power.level as usize] +=
-            now.duration_since(self.last_account).as_millis() as u64;
+        let today = system::local_date();
+        let dt_ms = now.duration_since(self.last_account).as_millis() as u64;
+        self.stats.record_level_ms(&today, self.power.level, dt_ms);
         self.last_account = now;
-        self.telemetry
-            .sample(now, self.power.level, self.policy.mode);
+        self.telemetry.sample(
+            now,
+            &today,
+            self.power.level,
+            self.policy.mode,
+            &mut self.stats,
+        );
         if self.enhanced.is_some_and(|t| t.elapsed().as_secs() > 9) {
             self.enhanced = None;
             self.history
@@ -270,7 +304,7 @@ impl Core {
                     Level::Original => (
                         "恢复原计划",
                         if old == Level::Eco
-                            && let Some(avg) = self.telemetry.eco_avg_w()
+                            && let Some(avg) = self.telemetry.eco_avg_w(&self.stats, &today)
                         {
                             format!("使用原有电源设置 · 节能均耗 {avg:.1}W")
                         } else if let Some(s) = &summary {
@@ -371,15 +405,22 @@ impl Core {
                 }
             }
         }
+        self.flush_persisted(false);
     }
     fn status(&self, panel: bool) -> Value {
+        let today = system::local_date();
+        let agg_today = self.stats.aggregate(&today, 1);
         let rows = self.book.rows(&self.priority.managed, &self.plan);
         let agents: HashSet<_> = self.book.roots.values().map(|r| r.name.as_str()).collect();
-        let mut status = json!({"config":self.config,"pid":std::process::id(),"version":self.update.version,"previous":self.update.previous,"mode":self.policy.mode,"label":self.policy.mode.label(),"reason":self.policy.reason,"power":self.power.level,"power_stats":self.telemetry.snapshot(),"potential":self.policy.proposed,"online":self.awake,"cpu":self.book.cpu,"agent_cpu":self.book.agent_cpu,"agents":agents.len(),"agent_rows":rows,"tracked":self.book.entries.len(),"retained":self.book.graph.len(),"empty":self.book.graph.is_empty(),"games":self.book.lib.len(),"managed":self.priority.managed.len(),"planned":self.plan.len(),"leases":self.leases.len(),"error":self.error,"etw":self.live_events(),"private_kb":system::memory(),"update":self.update.message,"update_state":self.update.state,"update_checked":self.update.checked_at,"pending":self.update.pending,"updating":self.update.busy,"uptime":self.since.elapsed().as_secs(),"eco_seconds":self.counts[1]/1000,"burst_seconds":self.counts[2]/1000,"pause_seconds":self.pause.map(|(t,_)|t.saturating_duration_since(Instant::now()).as_secs())});
+        let update_checked = self
+            .stats
+            .last_update_check_display(&today)
+            .or_else(|| self.update.checked_at.clone());
+        let mut status = json!({"config":self.config,"pid":std::process::id(),"version":self.update.version,"previous":self.update.previous,"mode":self.policy.mode,"label":self.policy.mode.label(),"reason":self.policy.reason,"power":self.power.level,"power_stats":self.telemetry.snapshot(&self.stats,&today),"potential":self.policy.proposed,"online":self.awake,"cpu":self.book.cpu,"agent_cpu":self.book.agent_cpu,"agents":agents.len(),"agent_rows":rows,"tracked":self.book.entries.len(),"retained":self.book.graph.len(),"empty":self.book.graph.is_empty(),"games":self.book.lib.len(),"managed":self.priority.managed.len(),"planned":self.plan.len(),"leases":self.leases.len(),"error":self.error,"etw":self.live_events(),"private_kb":system::memory(),"update":self.update.message,"update_state":self.update.state,"update_checked":update_checked,"pending":self.update.pending,"updating":self.update.busy,"uptime":self.since.elapsed().as_secs(),"eco_seconds":agg_today.level_ms[1]/1000,"burst_seconds":agg_today.level_ms[2]/1000,"pause_seconds":self.pause.map(|(t,_)|t.saturating_duration_since(Instant::now()).as_secs()),"history_total":self.history.len(),"history_rev":self.history.rev(),"history_retention_days":journal::RETENTION_DAYS});
         if panel {
-            status["events"] = json!(self.history.entries());
+            status["events"] = json!(self.history.preview_views(&today));
         } else {
-            status["history"] = json!(self.history.lines());
+            status["history"] = json!(self.history.preview_lines(&today));
         }
         status
     }
@@ -558,11 +599,25 @@ impl Core {
                 }
                 return Ok(self.status(panel));
             }
-            "power" => return Ok(self.telemetry.snapshot()),
+            "power" => return Ok(self.telemetry.snapshot(&self.stats, &system::local_date())),
             "reset_power" => {
-                self.telemetry.reset();
+                self.telemetry.reset(&mut self.stats);
                 self.history
-                    .record("电源", "重置功耗统计", "重新累计本次运行能耗");
+                    .record("电源", "重置功耗统计", "已清空本地能耗与时长统计");
+                self.flush_persisted(true);
+            }
+            "history" => {
+                let offset = q["offset"].as_u64().unwrap_or(0) as usize;
+                let default_limit = if panel { 400 } else { 80 };
+                let limit = q["limit"].as_u64().unwrap_or(default_limit) as usize;
+                let query = q["query"].as_str().unwrap_or("");
+                return Ok(self.history.query_page(
+                    &system::local_date(),
+                    query,
+                    offset,
+                    limit,
+                    !panel,
+                ));
             }
             "set" => self.set(&q["patch"])?,
             "pause15" => self.tray(5)?,
@@ -658,12 +713,21 @@ impl Core {
                 Ok(Msg::Rpc(p, q, reply)) => {
                     let _ = reply.send(self.request(p, q));
                 }
-                Ok(Msg::Download(res)) => match self.update.complete(res, system::time()) {
-                    Ok(()) => self
-                        .history
-                        .record("更新", "检查更新", &self.update.message),
-                    Err(e) => self.fail(e),
-                },
+                Ok(Msg::Download(res)) => {
+                    let (ts, date, clock) = system::local_stamp();
+                    match self.update.complete(res, clock.clone()) {
+                        Ok(()) => self
+                            .history
+                            .record("更新", "检查更新", &self.update.message),
+                        Err(e) => self.fail(e),
+                    }
+                    self.stats.set_last_update_check(stats::CheckStamp {
+                        ts,
+                        date,
+                        time: clock,
+                    });
+                    self.flush_persisted(true);
+                }
                 Ok(Msg::Locked(v)) => {
                     self.locked = v;
                     self.tick(true)
@@ -695,6 +759,7 @@ impl Core {
             self.fail(e)
         }
         let _ = power::keep_awake(false);
+        self.flush_persisted(true);
         self.exit.unwrap_or(0)
     }
 }

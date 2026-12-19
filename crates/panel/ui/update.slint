@@ -1,16 +1,14 @@
-import { Ink, Txt, Sub, H2, Card, Btn, OptionRow, Line } from "widgets.slint";
+import { Ink, Txt, Sub, Card, Btn, OptionRow, Line } from "widgets.slint";
 
 export component UpdatePage inherits VerticalLayout {
     in property <string> version;
     in property <string> pending;
-    in property <string> previous;
     in property <string> state: "idle";
     in property <string> checked-at;
     in property <bool> busy;
     in property <bool> unattended;
     callback check();
     callback apply();
-    callback rollback();
     callback toggle-auto();
 
     spacing: 12px;
@@ -92,79 +90,15 @@ export component UpdatePage inherits VerticalLayout {
 
     Card {
         VerticalLayout {
-            padding-left: 21px; padding-right: 21px; padding-top: 8px; padding-bottom: 8px; spacing: 2px;
+            padding-left: 21px; padding-right: 21px; padding-top: 8px; padding-bottom: 8px;
             OptionRow {
                 label: "空闲时自动应用更新";
                 hint: "挂机且没有计算任务或加速申请时自动重启 QuietShift，电脑不会重启";
                 on: root.unattended;
                 flipped => { root.toggle-auto(); }
             }
-            Line {}
-            Rectangle {
-                height: 58px;
-                HorizontalLayout {
-                    spacing: 12px;
-                    VerticalLayout {
-                        alignment: center; horizontal-stretch: 1; spacing: 2px; min-width: 0px;
-                        Txt { text: "版本回退"; font-weight: 550; }
-                        Sub {
-                            text: root.previous != "" ?
-                                "已保留上一可用版本 " + root.previous + "，异常时可一键切回" :
-                                "升级后将自动保留上一可用版本用于快速回退";
-                            min-width: 0px;
-                        }
-                    }
-                    if root.previous != "": Btn {
-                        y: 12px; label: "切回 " + root.previous; enabled: !root.busy;
-                        clicked => { root.rollback(); }
-                    }
-                    if root.previous == "": Sub { text: "无历史版本"; }
-                }
-            }
         }
     }
 
-    Card {
-        vertical-stretch: 1;
-        VerticalLayout {
-            padding-left: 21px; padding-right: 21px; padding-top: 18px; padding-bottom: 18px; spacing: 10px;
-            H2 { text: "更新机制"; height: 22px; }
-            Line {}
-            HorizontalLayout {
-                spacing: 16px; vertical-stretch: 1;
-                VerticalLayout {
-                    horizontal-stretch: 1; spacing: 5px;
-                    Txt { text: "增量热更新"; font-weight: 600; }
-                    Text {
-                        text: "仅下载有变化的组件，涵盖运行核心、面板、Agent 规则与 MCP 桥接。";
-                        font-size: 12px; color: Ink.dim; wrap: word-wrap;
-                    }
-                }
-                VerticalLayout {
-                    padding-top: 2px; padding-bottom: 2px;
-                    Rectangle { width: 1px; background: Ink.border; }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1; spacing: 5px;
-                    Txt { text: "签名校验"; font-weight: 600; }
-                    Text {
-                        text: "所有更新包均使用内置发布者公钥校验，未通过验证的文件不会激活。";
-                        font-size: 12px; color: Ink.dim; wrap: word-wrap;
-                    }
-                }
-                VerticalLayout {
-                    padding-top: 2px; padding-bottom: 2px;
-                    Rectangle { width: 1px; background: Ink.border; }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1; spacing: 5px;
-                    Txt { text: "自动回退保护"; font-weight: 600; }
-                    Text {
-                        text: "后台每 6 小时静默检查；若新版本启动异常，将自动回退至上一稳定版本。";
-                        font-size: 12px; color: Ink.dim; wrap: word-wrap;
-                    }
-                }
-            }
-        }
-    }
+    Rectangle { vertical-stretch: 1; }
 }

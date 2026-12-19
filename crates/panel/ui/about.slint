@@ -1,0 +1,148 @@
+import { Ink, Txt, Sub, Card, Btn, Line } from "widgets.slint";
+
+component EnvCell inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> mono: false;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    spacing: 4px;
+    Sub { text: root.label; font-size: 12px; }
+    Txt {
+        text: root.value;
+        font-size: 13px;
+        font-weight: 550;
+        font-family: root.mono ? "Consolas" : "Microsoft YaHei UI";
+        min-width: 0px;
+    }
+}
+
+export component AboutPage inherits VerticalLayout {
+    in property <string> version;
+    in property <string> listener;
+    in property <string> uptime;
+    in property <string> ram;
+    in property <string> power-sensors;
+    callback check-update();
+    callback open-repo();
+    callback open-notices();
+
+    spacing: 18px;
+    padding-top: 20px;
+    padding-bottom: 6px;
+
+    // Frameless centered hero directly on the page background (no card or backing box behind logo).
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../../../lab/design/logo.svg");
+                width: 56px;
+                height: 56px;
+            }
+        }
+        Txt {
+            text: "QuietShift";
+            font-size: 22px;
+            font-weight: 700;
+            font-family: "Segoe UI";
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            if root.version != "": Rectangle {
+                height: 22px;
+                width: ver-txt.preferred-width + 18px;
+                border-radius: 11px;
+                background: Ink.accent-bg;
+                ver-txt := Txt {
+                    text: root.version;
+                    font-size: 12px;
+                    font-weight: 600;
+                    font-family: "Consolas";
+                    color: Ink.accent;
+                    horizontal-alignment: center;
+                }
+            }
+            Sub {
+                text: "Windows 本地进程与电源调度";
+                font-size: 13px;
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                height: 26px;
+                width: repo-txt.preferred-width + 20px;
+                border-radius: 6px;
+                background: repo-hit.has-hover ? Ink.hover : transparent;
+                accessible-role: button;
+                accessible-label: "打开 GitHub 仓库 https://github.com/HoshinoSuzumi/QuietShift";
+                accessible-action-default => { root.open-repo(); }
+                repo-txt := Txt {
+                    text: "https://github.com/HoshinoSuzumi/QuietShift";
+                    font-size: 12px;
+                    font-family: "Consolas";
+                    color: repo-hit.has-hover || repo-key.has-focus ? Ink.accent : Ink.dim;
+                    horizontal-alignment: center;
+                }
+                repo-key := FocusScope {
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") { root.open-repo(); return accept; }
+                        return reject;
+                    }
+                }
+                repo-hit := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-repo(); }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 10px;
+            padding-top: 2px;
+            Btn {
+                label: "检查更新";
+                clicked => { root.check-update(); }
+            }
+            Btn {
+                label: "第三方许可";
+                flat: true;
+                clicked => { root.open-notices(); }
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            padding-left: 22px;
+            padding-right: 22px;
+            padding-top: 16px;
+            padding-bottom: 16px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 24px;
+                EnvCell { label: "运行平台"; value: "Windows 11 x64"; }
+                EnvCell { label: "进程监听"; value: root.listener; }
+            }
+            Line {}
+            HorizontalLayout {
+                spacing: 24px;
+                EnvCell { label: "运行时间"; value: root.uptime; }
+                EnvCell { label: "核心内存"; value: root.ram; mono: true; }
+            }
+            Line {}
+            EnvCell { label: "功耗传感"; value: root.power-sensors; }
+        }
+    }
+
+    Sub {
+        text: "进程识别与调度均在本机完成";
+        horizontal-alignment: center;
+    }
+
+    Rectangle { vertical-stretch: 1; }
+}

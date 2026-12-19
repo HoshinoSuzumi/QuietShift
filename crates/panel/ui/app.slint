@@ -1,8 +1,9 @@
-import { Ink, Txt, Sub, H2, Card, Btn, Jump, SectionTab, Nav, OptionRow, Field, Metric, InfoRow, Line } from "widgets.slint";
+import { Ink, Txt, Sub, H2, Card, Btn, Jump, SectionTab, Nav, OptionRow, Field, Metric, Line } from "widgets.slint";
 import { ListView, Palette } from "std-widgets.slint";
 import { RecentHistory, HistoryPage, LogRow } from "history.slint";
 import { PowerPage, PowerBucketRow } from "power.slint";
 import { UpdatePage } from "update.slint";
+import { AboutPage } from "about.slint";
 export { LogRow } from "history.slint";
 export { PowerBucketRow } from "power.slint";
 
@@ -27,7 +28,8 @@ export component App inherits Window {
     in property <string> runtime; in property <string> uptime;
     in property <string> pending; in property <string> previous; in property <string> update-state: "idle"; in property <string> update-checked; in property <bool> busy;
     in property <string> problem; in-out property <string> toast;
-    in property <[LogRow]> activity; in property <[LogRow]> matches; in-out property <string> query;
+    in property <[LogRow]> recent-activity; in property <[LogRow]> activity; in property <[LogRow]> matches; in-out property <string> query;
+    in-out property <string> stats-range: "today";
     in property <[Group]> groups; in property <[Row]> rows; in property <[Rule]> rules; in-out property <string> filter;
     in property <string> force; in property <int> delay; in property <bool> eco; in property <bool> screen; in property <bool> boost;
     in property <bool> mcp; in property <bool> etw; in property <bool> startup; in property <bool> unattended; in property <bool> online;
@@ -59,10 +61,14 @@ export component App inherits Window {
     callback receive();
     callback filter-changed();
     callback query-changed();
+    callback range-changed();
+    callback history-opened();
     changed filter => { root.filter-changed(); }
     changed only-workers => { root.filter-changed(); }
     changed compact => { root.filter-changed(); }
     changed query => { root.query-changed(); }
+    changed stats-range => { root.range-changed(); }
+    changed page => { if (root.page == 5) { root.history-opened(); } }
     callback action(string, string);
     callback change(string, string);
     property <color> tint: power == "Burst" ? Ink.amber : power == "Eco" ? Ink.success : Ink.bright;
@@ -81,28 +87,79 @@ export component App inherits Window {
                 Nav { label: "运行概览"; icon: @image-url("../../../lab/design/nav-overview.svg"); current: root.page == 0 || root.page == 5 || root.page == 6; clicked => { root.page = 0; } }
                 Nav { label: "Agent 进程"; icon: @image-url("../../../lab/design/nav-processes.svg"); current: root.page == 1; clicked => { root.page = 1; } }
                 Nav { label: "调度规则"; icon: @image-url("../../../lab/design/nav-rules.svg"); current: root.page == 2; clicked => { root.page = 2; } }
-                Nav { label: "设置与更新"; icon: @image-url("../../../lab/design/nav-settings.svg"); current: root.page == 3; clicked => { root.page = 3; } }
+                Nav { label: "设置"; icon: @image-url("../../../lab/design/nav-settings.svg"); current: root.page == 3; clicked => { root.page = 3; } }
                 Rectangle { vertical-stretch: 1; }
                 if root.pending != "": HorizontalLayout {
                     padding-left: 7px; alignment: start;
-                    Jump { label: root.pending + " 已就绪"; limit: 148px; clicked => { root.page = 3; root.tab = 1; } }
+                    Jump { label: root.pending + " 已就绪"; limit: 148px; clicked => { root.page = 3; root.tab = 2; } }
                 }
-                Line {}
-                VerticalLayout {
-                    height: root.online && root.power-available ? 76px : 58px; padding-top: 10px; padding-left: 9px; spacing: 3px;
-                    Txt { text: root.online ? "核心在线" : "正在连接"; color: root.online ? Ink.success : Ink.dim; font-size: 13px; font-weight: 600; }
-                    Sub { text: root.online ? "内存   " + root.ram : ""; }
-                    if root.online && root.power-available: Rectangle {
-                        height: 18px; border-radius: 4px;
-                        background: side-power.has-hover ? Ink.rail-hover : transparent;
-                        Sub {
-                            x: 0; width: parent.width; height: parent.height;
-                            text: "功耗   " + root.power-total;
-                            color: side-power.has-hover ? Ink.accent : Ink.dim;
+                Rectangle {
+                    border-radius: 8px;
+                    background: Ink.card;
+                    border-width: 1px;
+                    border-color: Ink.border;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 7px;
+                        HorizontalLayout {
+                            height: 18px;
+                            spacing: 7px;
+                            Rectangle {
+                                y: 5.5px;
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: root.online ? Ink.success : Ink.dim;
+                            }
+                            Txt {
+                                text: root.online ? "核心在线" : "正在连接";
+                                color: root.online ? Ink.bright : Ink.dim;
+                                font-size: 12px;
+                                font-weight: 650;
+                            }
                         }
-                        side-power := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.page = 6; }
+                        if root.online: Line {}
+                        if root.online: HorizontalLayout {
+                            height: 18px;
+                            padding-left: 2px;
+                            padding-right: 2px;
+                            Sub { text: "内存"; font-size: 12px; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Txt { text: root.ram; font-family: "Consolas"; font-size: 12px; color: Ink.normal; horizontal-alignment: right; }
+                        }
+                        if root.online && root.power-available: Rectangle {
+                            height: 24px;
+                            border-radius: 5px;
+                            background: side-power.has-hover ? Ink.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "实时功耗，点击查看统计";
+                            accessible-action-default => { root.page = 6; }
+                            HorizontalLayout {
+                                padding-left: 2px;
+                                padding-right: 2px;
+                                spacing: 4px;
+                                Sub { text: "功耗"; font-size: 12px; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Txt {
+                                    text: root.power-total;
+                                    font-family: "Consolas";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: side-power.has-hover ? Ink.accent : root.tint;
+                                    horizontal-alignment: right;
+                                }
+                                Image {
+                                    y: 6.5px;
+                                    width: 11px;
+                                    height: 11px;
+                                    source: @image-url("chevron-right.svg");
+                                    colorize: side-power.has-hover ? Ink.accent : Ink.dim;
+                                }
+                            }
+                            side-power := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.page = 6; }
+                            }
                         }
                     }
                 }
@@ -114,7 +171,7 @@ export component App inherits Window {
                 height: 60px; padding-top: 18px; spacing: 12px;
                 Txt {
                     font-size: 21px; font-weight: 700;
-                    text: root.page == 0 ? "运行概览" : root.page == 1 ? "Agent 进程" : root.page == 2 ? "调度规则" : root.page == 5 ? "调度记录" : root.page == 6 ? "功耗统计" : "设置与更新";
+                    text: root.page == 0 ? "运行概览" : root.page == 1 ? "Agent 进程" : root.page == 2 ? "调度规则" : root.page == 5 ? "调度记录" : root.page == 6 ? "功耗统计" : "设置";
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Rectangle {
@@ -270,12 +327,42 @@ export component App inherits Window {
                                 Jump { label: "全部"; clicked => { root.query = ""; root.page = 5; } }
                             }
                             Line {}
-                            RecentHistory { entries: root.activity; vertical-stretch: 1; }
+                            RecentHistory { entries: root.recent-activity; vertical-stretch: 1; }
                         }
                     }
                 }
                 HorizontalLayout {
-                    height: 19px; spacing: 14px;
+                    height: 24px; spacing: 10px;
+                    Rectangle {
+                        height: 24px; border-radius: 6px; background: Ink.switch-track;
+                        HorizontalLayout {
+                            padding: 2px; spacing: 1px;
+                            for item in [{key:"today",label:"今日",a11y:"今日统计"},{key:"7d",label:"7天",a11y:"近 7 天统计"},{key:"30d",label:"30天",a11y:"近 30 天统计"}]: Rectangle {
+                                height: 20px; width: seg-lbl.preferred-width + 14px; border-radius: 4px;
+                                background: root.stats-range == item.key ? Ink.switch-thumb : seg-hit.has-hover ? Ink.hover : transparent;
+                                border-width: seg-key.has-focus ? 1px : 0px;
+                                border-color: Ink.accent;
+                                accessible-role: button;
+                                accessible-label: item.a11y;
+                                accessible-action-default => { root.stats-range = item.key; }
+                                seg-lbl := Txt {
+                                    text: item.label; font-size: 11px; font-weight: 600;
+                                    color: root.stats-range == item.key ? Ink.accent : Ink.dim;
+                                    horizontal-alignment: center;
+                                }
+                                seg-key := FocusScope {
+                                    key-pressed(ev) => {
+                                        if (ev.text == Key.Return || ev.text == " ") { root.stats-range = item.key; return accept; }
+                                        return reject;
+                                    }
+                                }
+                                seg-hit := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.stats-range = item.key; }
+                                }
+                            }
+                        }
+                    }
                     Sub { text: root.automatic; }
                     if root.control == "auto": Sub { text: root.boost-time; }
                     if root.control == "auto": Sub { text: root.grants; }
@@ -293,6 +380,7 @@ export component App inherits Window {
             if root.page == 6: PowerPage {
                 available: root.power-available;
                 tint: root.tint;
+                range <=> root.stats-range;
                 cpu-now: root.power-cpu-now;
                 cpu-summary: root.power-cpu-summary;
                 gpu-now: root.power-gpu-now;
@@ -425,7 +513,7 @@ export component App inherits Window {
                     Line { y: parent.height - self.height; }
                     HorizontalLayout {
                         spacing: 27px; alignment: start;
-                        for item[index] in ["节能与行为", "检查更新", "Agent 接入", "关于"]: SectionTab {
+                        for item[index] in ["节能与行为", "Agent 接入", "检查更新", "关于"]: SectionTab {
                             label: item; selected: root.tab == index;
                             clicked => { root.tab = index; }
                         }
@@ -469,21 +557,19 @@ export component App inherits Window {
                         Rectangle { vertical-stretch: 1; }
                     }
                 }
-                if root.tab == 1: UpdatePage {
+                if root.tab == 2: UpdatePage {
                     vertical-stretch: 1;
                     version: root.version;
                     pending: root.pending;
-                    previous: root.previous;
                     state: root.update-state;
                     checked-at: root.update-checked;
                     busy: root.busy;
                     unattended: root.unattended;
                     check => { root.action("check", ""); }
                     apply => { root.action("apply", ""); }
-                    rollback => { root.action("rollback", ""); }
                     toggle-auto => { root.change("auto_update", root.unattended ? "false" : "true"); }
                 }
-                if root.tab == 2: Card {
+                if root.tab == 1: Card {
                     VerticalLayout {
                         padding: 21px; spacing: 14px;
                         H2 { text: "本地 MCP 服务"; height: 26px; }
@@ -504,37 +590,16 @@ export component App inherits Window {
                         Rectangle { vertical-stretch: 1; }
                     }
                 }
-                if root.tab == 3: Card {
-                    VerticalLayout {
-                        padding: 24px; spacing: 6px;
-                        HorizontalLayout {
-                            height: 66px; spacing: 14px;
-                            Image { source: @image-url("../../../lab/design/logo.svg"); width: 46px; height: 46px; y: 10px; }
-                            VerticalLayout {
-                                alignment: center; spacing: 3px;
-                                Txt { text: "QuietShift"; font-size: 21px; font-family: "Segoe UI"; font-weight: 700; }
-                                Sub { text: "Windows 本地进程与电源调度"; }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Jump { y: 17px; label: "检查更新"; clicked => { root.tab = 1; } }
-                        }
-                        Rectangle { height: 4px; }
-                        Line {}
-                        InfoRow { label: "发布版本"; value: root.version; }
-                        InfoRow { label: "运行平台"; value: "Windows 11 x64"; }
-                        InfoRow { label: "进程监听"; value: root.listener; }
-                        InfoRow { label: "运行时间"; value: root.uptime; }
-                        InfoRow { label: "核心内存"; value: root.ram; }
-                        InfoRow { label: "功耗传感"; value: root.power-sensors; }
-                        Line {}
-                        HorizontalLayout {
-                            height: 46px;
-                            Sub { text: "进程识别与调度均在本机完成"; }
-                            Rectangle { horizontal-stretch: 1; }
-                            Jump { y: 7px; label: "第三方许可"; clicked => { root.action("notices",""); } }
-                        }
-                        Rectangle { vertical-stretch: 1; }
-                    }
+                if root.tab == 3: AboutPage {
+                    vertical-stretch: 1;
+                    version: root.version;
+                    listener: root.listener;
+                    uptime: root.uptime;
+                    ram: root.ram;
+                    power-sensors: root.power-sensors;
+                    check-update => { root.tab = 2; }
+                    open-repo => { root.action("github", ""); }
+                    open-notices => { root.action("notices", ""); }
                 }
             }
         }

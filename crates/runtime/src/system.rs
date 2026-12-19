@@ -293,11 +293,89 @@ pub fn cpu_ticks() -> (u64, u64) {
     unsafe { GetSystemTimes(&mut idle, &mut k, &mut u) };
     (ft(idle), ft(k) + ft(u))
 }
-pub fn time() -> String {
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn local_date() -> String {
+    local_stamp().1
+}
+pub fn local_stamp() -> (u64, String, String) {
+    let ts = now_unix_secs();
     unsafe {
         let mut t = SYSTEMTIME::default();
         windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
-        format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+        (
+            ts,
+            format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay),
+            format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond),
+        )
+    }
+}
+/// Howard Hinnant's Gregorian `days_from_civil` algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+/// Howard Hinnant's Gregorian `civil_from_days` algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = mp + if mp < 10 { 3 } else { -9 }; // [1, 12]
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+pub fn parse_date_days(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let year: i64 = raw[0..4].parse().ok()?;
+    let month: u32 = raw[5..7].parse().ok()?;
+    let day: u32 = raw[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    Some(days)
+}
+#[cfg(test)]
+pub fn format_days_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+pub fn format_display_time(date: &str, clock: &str, today: &str, short: bool) -> String {
+    if date == today || date.len() < 10 {
+        return clock.to_owned();
+    }
+    let mm_dd = &date[5..10];
+    if short && clock.len() >= 5 {
+        format!("{mm_dd} {}", &clock[..5])
+    } else {
+        format!("{mm_dd} {clock}")
     }
 }
 pub fn locked() -> Option<bool> {
@@ -349,5 +427,55 @@ mod tests {
         assert!(row.born <= now_filetime());
         assert!(checked(me, row.born + 1, false).is_none());
         assert!(checked(me, row.born, false).is_some());
+    }
+    #[test]
+    fn calendar_and_display_time_helpers() {
+        assert_eq!(parse_date_days("1970-01-01"), Some(0));
+        assert_eq!(format_days_date(0), "1970-01-01");
+        assert!(parse_date_days("2024-02-29").is_some());
+        assert!(parse_date_days("2025-02-29").is_none());
+        assert!(parse_date_days("2026-02-30").is_none());
+        assert!(parse_date_days("2026-13-01").is_none());
+        assert!(parse_date_days("2026-00-10").is_none());
+        assert!(parse_date_days("2026-1-01").is_none());
+        assert!(parse_date_days("2026/01/01").is_none());
+        assert!(parse_date_days("202a-01-01").is_none());
+
+        let d1 = parse_date_days("2026-12-31").unwrap();
+        let d2 = parse_date_days("2027-01-01").unwrap();
+        assert_eq!(d2 - d1, 1);
+        assert_eq!(format_days_date(d1), "2026-12-31");
+        assert_eq!(format_days_date(d2), "2027-01-01");
+
+        let leap_start = parse_date_days("2024-02-28").unwrap();
+        assert_eq!(format_days_date(leap_start + 1), "2024-02-29");
+        assert_eq!(format_days_date(leap_start + 2), "2024-03-01");
+
+        for offset in -400..=800 {
+            let d = d1 + offset;
+            let s = format_days_date(d);
+            assert_eq!(parse_date_days(&s), Some(d), "roundtrip failed for {s}");
+        }
+
+        assert_eq!(
+            format_display_time("2026-12-19", "08:30:45", "2026-12-19", false),
+            "08:30:45"
+        );
+        assert_eq!(
+            format_display_time("2026-12-19", "08:30:45", "2026-12-19", true),
+            "08:30:45"
+        );
+        assert_eq!(
+            format_display_time("2026-12-18", "08:30:45", "2026-12-19", false),
+            "12-18 08:30:45"
+        );
+        assert_eq!(
+            format_display_time("2026-12-18", "08:30:45", "2026-12-19", true),
+            "12-18 08:30"
+        );
+        assert_eq!(
+            format_display_time("bad", "08:30:45", "2026-12-19", true),
+            "08:30:45"
+        );
     }
 }

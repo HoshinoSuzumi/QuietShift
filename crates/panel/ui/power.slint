@@ -12,6 +12,7 @@ export struct PowerBucketRow {
 export component PowerPage inherits VerticalLayout {
     in property <bool> available;
     in property <color> tint: Ink.bright;
+    in-out property <string> range: "today";
     in property <string> cpu-now;
     in property <string> cpu-summary;
     in property <string> gpu-now;
@@ -31,9 +32,26 @@ export component PowerPage inherits VerticalLayout {
     HorizontalLayout {
         height: 36px; spacing: 12px;
         Jump { y: 2px; label: "返回概览"; back: true; clicked => { root.back(); } }
-        Rectangle { horizontal-stretch: 1; }
-        Sub { text: root.sensors; }
-        Btn { label: "重置统计"; flat: true; enabled: root.available; clicked => { root.reset(); } }
+        Rectangle {
+            y: 1px; height: 34px; border-radius: 8px; background: Ink.switch-track;
+            HorizontalLayout {
+                padding: 3px; spacing: 1px;
+                Btn {
+                    height: 28px; label: "今日"; segment: true; selected: root.range == "today";
+                    clicked => { root.range = "today"; }
+                }
+                Btn {
+                    height: 28px; label: "近 7 天"; segment: true; selected: root.range == "7d";
+                    clicked => { root.range = "7d"; }
+                }
+                Btn {
+                    height: 28px; label: "近 30 天"; segment: true; selected: root.range == "30d";
+                    clicked => { root.range = "30d"; }
+                }
+            }
+        }
+        Sub { text: root.sensors; horizontal-stretch: 1; min-width: 0px; horizontal-alignment: right; }
+        Btn { label: "重置统计"; flat: true; enabled: true; clicked => { root.reset(); } }
     }
 
     Card {
@@ -76,7 +94,7 @@ export component PowerPage inherits VerticalLayout {
                         height: 48px; border-radius: 5px;
                         background: row-hit.has-hover ? Ink.hover : transparent;
                         HorizontalLayout {
-                            padding-left: 6px; padding-right: 6px; spacing: 8px;
+                            padding-left: 6px; padding-right: 6px; spacing: 6px;
                             VerticalLayout {
                                 alignment: center; horizontal-stretch: 1; spacing: 2px; min-width: 0px;
                                 Txt {
@@ -86,8 +104,8 @@ export component PowerPage inherits VerticalLayout {
                                 Sub { text: r.detail; font-size: 11px; min-width: 0px; }
                             }
                             Sub { text: r.duration; width: 68px; horizontal-alignment: right; }
-                            Txt { text: r.avg; width: 66px; font-weight: 600; horizontal-alignment: right; }
-                            Sub { text: r.energy; width: 74px; horizontal-alignment: right; }
+                            Txt { text: r.avg; width: 58px; font-weight: 600; horizontal-alignment: right; }
+                            Sub { text: r.energy; width: 64px; horizontal-alignment: right; }
                         }
                         row-hit := TouchArea {}
                     }
@@ -110,15 +128,15 @@ export component PowerPage inherits VerticalLayout {
                         height: 48px; border-radius: 5px;
                         background: mode-hit.has-hover ? Ink.hover : transparent;
                         HorizontalLayout {
-                            padding-left: 6px; padding-right: 6px; spacing: 8px;
+                            padding-left: 6px; padding-right: 6px; spacing: 6px;
                             VerticalLayout {
                                 alignment: center; horizontal-stretch: 1; spacing: 2px; min-width: 0px;
                                 Txt { text: r.label; font-weight: 600; }
                                 Sub { text: r.detail; font-size: 11px; min-width: 0px; }
                             }
                             Sub { text: r.duration; width: 68px; horizontal-alignment: right; }
-                            Txt { text: r.avg; width: 66px; font-weight: 600; horizontal-alignment: right; }
-                            Sub { text: r.energy; width: 74px; horizontal-alignment: right; }
+                            Txt { text: r.avg; width: 58px; font-weight: 600; horizontal-alignment: right; }
+                            Sub { text: r.energy; width: 64px; horizontal-alignment: right; }
                         }
                         mode-hit := TouchArea {}
                     }

@@ -1,5 +1,9 @@
 //! Zero-driver, non-admin CPU package (Windows EMI) and GPU (NVIDIA NVML) power telemetry.
-use crate::{Mode, power::Level};
+use crate::{
+    Mode,
+    power::Level,
+    stats::{MAX_VALID_WATTS, STATS_RETENTION_DAYS, StatsLedger, combine_opt_sum, round1},
+};
 use qs_common::{Handle, wide};
 use serde_json::{Value, json};
 use std::{
@@ -46,7 +50,7 @@ const EMI_VERSION_V2: u16 = 2;
 const EMI_UNIT_PICOWATT_HOURS: u32 = 0;
 const EMI_MIN_TICKS: u64 = 1_000_000; // 100 ms in 100 ns ticks
 const EMI_MAX_TICKS: u64 = 600_000_000; // 60 s in 100 ns ticks
-const MAX_WATTS: f64 = 2000.0;
+const MAX_WATTS: f64 = MAX_VALID_WATTS;
 
 type CmGetSizeFn = unsafe extern "system" fn(*mut u32, *const GUID, *const u16, u32) -> u32;
 type CmGetListFn = unsafe extern "system" fn(*const GUID, *const u16, *mut u16, u32, u32) -> u32;
@@ -540,65 +544,17 @@ impl Drop for NvmlGpuSensor {
 // SAFETY: NVML device handles and HMODULE are owned exclusively by Telemetry on the runtime core thread.
 unsafe impl Send for NvmlGpuSensor {}
 
-#[derive(Debug, Default, Clone)]
-struct Bucket {
-    cpu_ms: u64,
-    gpu_ms: u64,
-    cpu_wh: f64,
-    gpu_wh: f64,
-}
-
-impl Bucket {
-    fn cpu_avg_w(&self) -> Option<f64> {
-        (self.cpu_ms > 0).then(|| self.cpu_wh * 3_600_000.0 / self.cpu_ms as f64)
-    }
-
-    fn gpu_avg_w(&self) -> Option<f64> {
-        (self.gpu_ms > 0).then(|| self.gpu_wh * 3_600_000.0 / self.gpu_ms as f64)
-    }
-
-    fn avg_w(&self) -> Option<f64> {
-        combine_opt_sum(self.cpu_avg_w(), self.gpu_avg_w())
-    }
-
-    fn total_ms(&self) -> u64 {
-        self.cpu_ms.max(self.gpu_ms)
-    }
-
-    fn total_wh(&self) -> f64 {
-        self.cpu_wh + self.gpu_wh
-    }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "seconds": self.total_ms() / 1000,
-            "avg_w": self.avg_w().map(round1),
-            "cpu_avg_w": self.cpu_avg_w().map(round1),
-            "gpu_avg_w": self.gpu_avg_w().map(round1),
-            "wh": round3(self.total_wh()),
-            "cpu_wh": round3(self.cpu_wh),
-            "gpu_wh": round3(self.gpu_wh),
-        })
-    }
-}
-
 #[derive(Debug, Default)]
-struct PowerLedger {
+struct LivePower {
     has_cpu: bool,
     has_gpu: bool,
     cpu_w: Option<f64>,
     gpu_w: Option<f64>,
     prev_gpu_w: Option<f64>,
-    cpu_peak_w: Option<f64>,
-    gpu_peak_w: Option<f64>,
-    peak_w: Option<f64>,
-    total: Bucket,
-    by_level: [Bucket; 3],
-    by_mode: [Bucket; 4],
     recent_w: VecDeque<f64>,
 }
 
-impl PowerLedger {
+impl LivePower {
     fn new(has_cpu: bool, has_gpu: bool) -> Self {
         Self {
             has_cpu,
@@ -612,45 +568,27 @@ impl PowerLedger {
         *self = Self::new(has_cpu, has_gpu);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
+        today: &str,
         level: Level,
         mode: Mode,
         cpu: Option<(f64, f64, u64)>,
         gpu_w: Option<f64>,
         gpu_dt_ms: Option<u64>,
+        stats: &mut StatsLedger,
     ) {
-        let level_idx = level as usize;
-        let mode_idx = mode as usize;
+        let prev_gpu_w = self.prev_gpu_w;
 
-        if let Some((w, wh, dt_ms)) = cpu {
+        if let Some((w, _, _)) = cpu {
             self.cpu_w = Some(w);
-            self.cpu_peak_w = Some(self.cpu_peak_w.map_or(w, |p| p.max(w)));
-            self.total.cpu_ms = self.total.cpu_ms.saturating_add(dt_ms);
-            self.total.cpu_wh += wh;
-            self.by_level[level_idx].cpu_ms = self.by_level[level_idx].cpu_ms.saturating_add(dt_ms);
-            self.by_level[level_idx].cpu_wh += wh;
-            self.by_mode[mode_idx].cpu_ms = self.by_mode[mode_idx].cpu_ms.saturating_add(dt_ms);
-            self.by_mode[mode_idx].cpu_wh += wh;
         } else if self.has_cpu {
             self.cpu_w = None;
         }
 
         if let Some(w) = gpu_w {
             self.gpu_w = Some(w);
-            self.gpu_peak_w = Some(self.gpu_peak_w.map_or(w, |p| p.max(w)));
-            if let (Some(prev), Some(dt_ms)) = (self.prev_gpu_w, gpu_dt_ms)
-                && dt_ms > 0
-            {
-                let wh = 0.5 * (prev + w) * (dt_ms as f64 / 3_600_000.0);
-                self.total.gpu_ms = self.total.gpu_ms.saturating_add(dt_ms);
-                self.total.gpu_wh += wh;
-                self.by_level[level_idx].gpu_ms =
-                    self.by_level[level_idx].gpu_ms.saturating_add(dt_ms);
-                self.by_level[level_idx].gpu_wh += wh;
-                self.by_mode[mode_idx].gpu_ms = self.by_mode[mode_idx].gpu_ms.saturating_add(dt_ms);
-                self.by_mode[mode_idx].gpu_wh += wh;
-            }
             self.prev_gpu_w = Some(w);
         } else {
             self.gpu_w = None;
@@ -659,13 +597,21 @@ impl PowerLedger {
 
         // Avoid pushing an incomplete GPU-only point on the very first pre-baseline sample when CPU EMI exists.
         let waiting_first_cpu = self.has_cpu && cpu.is_none() && gpu_dt_ms.is_none();
-        if !waiting_first_cpu && let Some(total_w) = self.total_w() {
-            self.peak_w = Some(self.peak_w.map_or(total_w, |p| p.max(total_w)));
+        let total_w = if !waiting_first_cpu {
+            self.total_w()
+        } else {
+            None
+        };
+        if let Some(w) = total_w {
             if self.recent_w.len() >= MAX_RECENT_SAMPLES {
                 self.recent_w.pop_front();
             }
-            self.recent_w.push_back(round1(total_w));
+            self.recent_w.push_back(round1(w));
         }
+
+        stats.record_power(
+            today, level, mode, cpu, gpu_w, prev_gpu_w, gpu_dt_ms, total_w,
+        );
     }
 
     fn total_w(&self) -> Option<f64> {
@@ -674,40 +620,45 @@ impl PowerLedger {
 
     fn snapshot(
         &self,
+        stats: &StatsLedger,
+        today: &str,
         cpu_source: Option<&'static str>,
         gpu_source: Option<&'static str>,
         gpu_name: Option<&str>,
     ) -> Value {
+        let agg_today = stats.aggregate(today, 1);
+        let agg_7d = stats.aggregate(today, 7);
+        let agg_30d = stats.aggregate(today, 30);
+        let today_json = agg_today.to_json();
+        let json_7d = agg_7d.to_json();
+        let json_30d = agg_30d.to_json();
         json!({
             "available": self.has_cpu || self.has_gpu,
+            "retention_days": STATS_RETENTION_DAYS,
             "cpu_w": self.cpu_w.map(round1),
             "gpu_w": self.gpu_w.map(round1),
             "total_w": self.total_w().map(round1),
-            "cpu_avg_w": self.total.cpu_avg_w().map(round1),
-            "gpu_avg_w": self.total.gpu_avg_w().map(round1),
-            "avg_w": self.total.avg_w().map(round1),
-            "cpu_peak_w": self.cpu_peak_w.map(round1),
-            "gpu_peak_w": self.gpu_peak_w.map(round1),
-            "peak_w": self.peak_w.map(round1),
-            "cpu_wh": round3(self.total.cpu_wh),
-            "gpu_wh": round3(self.total.gpu_wh),
-            "total_wh": round3(self.total.total_wh()),
-            "sample_seconds": self.total.total_ms() / 1000,
+            "cpu_avg_w": today_json["cpu_avg_w"],
+            "gpu_avg_w": today_json["gpu_avg_w"],
+            "avg_w": today_json["avg_w"],
+            "cpu_peak_w": today_json["cpu_peak_w"],
+            "gpu_peak_w": today_json["gpu_peak_w"],
+            "peak_w": today_json["peak_w"],
+            "cpu_wh": today_json["cpu_wh"],
+            "gpu_wh": today_json["gpu_wh"],
+            "total_wh": today_json["total_wh"],
+            "sample_seconds": today_json["sample_seconds"],
             "cpu_source": cpu_source,
             "gpu_source": gpu_source,
             "gpu_name": gpu_name,
-            "by_level": {
-                "original": self.by_level[Level::Original as usize].to_json(),
-                "eco": self.by_level[Level::Eco as usize].to_json(),
-                "burst": self.by_level[Level::Burst as usize].to_json(),
-            },
-            "by_mode": {
-                "daily": self.by_mode[Mode::Daily as usize].to_json(),
-                "away": self.by_mode[Mode::Away as usize].to_json(),
-                "work": self.by_mode[Mode::Work as usize].to_json(),
-                "game": self.by_mode[Mode::Game as usize].to_json(),
-            },
+            "by_level": today_json["by_level"],
+            "by_mode": today_json["by_mode"],
             "recent_w": self.recent_w,
+            "ranges": {
+                "today": today_json,
+                "7d": json_7d,
+                "30d": json_30d,
+            },
         })
     }
 }
@@ -719,7 +670,7 @@ pub struct Telemetry {
     gpu_source: Option<&'static str>,
     gpu_name: Option<String>,
     last_sample: Option<Instant>,
-    ledger: PowerLedger,
+    live: LivePower,
 }
 
 impl Telemetry {
@@ -729,7 +680,7 @@ impl Telemetry {
         let cpu_source = cpu.as_ref().map(|_| "Windows EMI");
         let gpu_source = gpu.as_ref().map(|_| "NVIDIA NVML");
         let gpu_name = gpu.as_ref().and_then(|g| g.name.clone());
-        let ledger = PowerLedger::new(cpu.is_some(), gpu.is_some());
+        let live = LivePower::new(cpu.is_some(), gpu.is_some());
         Self {
             cpu,
             gpu,
@@ -737,11 +688,18 @@ impl Telemetry {
             gpu_source,
             gpu_name,
             last_sample: None,
-            ledger,
+            live,
         }
     }
 
-    pub fn sample(&mut self, now: Instant, level: Level, mode: Mode) {
+    pub fn sample(
+        &mut self,
+        now: Instant,
+        today: &str,
+        level: Level,
+        mode: Mode,
+        stats: &mut StatsLedger,
+    ) {
         if self.cpu.is_none() && self.gpu.is_none() {
             return;
         }
@@ -758,12 +716,13 @@ impl Telemetry {
         self.last_sample = Some(now);
         let cpu_sample = self.cpu.as_mut().and_then(EmiCpuSensor::sample);
         let gpu_sample = self.gpu.as_ref().and_then(NvmlGpuSensor::sample);
-        self.ledger
-            .record(level, mode, cpu_sample, gpu_sample, wall_dt);
+        self.live
+            .record(today, level, mode, cpu_sample, gpu_sample, wall_dt, stats);
     }
 
-    pub fn reset(&mut self) {
-        self.ledger.reset();
+    pub fn reset(&mut self, stats: &mut StatsLedger) {
+        self.live.reset();
+        stats.reset();
         if let Some(cpu) = &mut self.cpu {
             // Drain pending counter delta into baseline so reset starts cleanly from now.
             let _ = cpu.sample();
@@ -771,22 +730,27 @@ impl Telemetry {
         self.last_sample = None;
     }
 
-    pub fn snapshot(&self) -> Value {
-        self.ledger
-            .snapshot(self.cpu_source, self.gpu_source, self.gpu_name.as_deref())
+    pub fn snapshot(&self, stats: &StatsLedger, today: &str) -> Value {
+        self.live.snapshot(
+            stats,
+            today,
+            self.cpu_source,
+            self.gpu_source,
+            self.gpu_name.as_deref(),
+        )
     }
 
     pub fn brief_json(&self) -> Option<Value> {
-        let total = self.ledger.total_w()?;
+        let total = self.live.total_w()?;
         Some(json!({
-            "cpu_w": self.ledger.cpu_w.map(round1),
-            "gpu_w": self.ledger.gpu_w.map(round1),
+            "cpu_w": self.live.cpu_w.map(round1),
+            "gpu_w": self.live.gpu_w.map(round1),
             "total_w": round1(total),
         }))
     }
 
     pub fn summary_text(&self) -> Option<String> {
-        match (self.ledger.cpu_w, self.ledger.gpu_w) {
+        match (self.live.cpu_w, self.live.gpu_w) {
             (Some(c), Some(g)) => Some(format!("{:.1}W (CPU {c:.1}W / GPU {g:.1}W)", c + g)),
             (Some(c), None) => Some(format!("CPU {c:.1}W")),
             (None, Some(g)) => Some(format!("GPU {g:.1}W")),
@@ -795,7 +759,7 @@ impl Telemetry {
     }
 
     pub fn tray_line(&self) -> Option<String> {
-        match (self.ledger.cpu_w, self.ledger.gpu_w) {
+        match (self.live.cpu_w, self.live.gpu_w) {
             (Some(c), Some(g)) => Some(format!("功耗 {:.0}W (CPU {c:.0}W · GPU {g:.0}W)", c + g)),
             (Some(c), None) => Some(format!("CPU 功耗 {c:.0}W")),
             (None, Some(g)) => Some(format!("GPU 功耗 {g:.0}W")),
@@ -803,28 +767,9 @@ impl Telemetry {
         }
     }
 
-    pub fn eco_avg_w(&self) -> Option<f64> {
-        self.ledger.by_level[Level::Eco as usize].avg_w()
+    pub fn eco_avg_w(&self, stats: &StatsLedger, today: &str) -> Option<f64> {
+        stats.aggregate(today, 1).by_level[Level::Eco as usize].avg_w()
     }
-}
-
-fn combine_opt_sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x + y),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
-}
-
-fn round1(v: f64) -> f64 {
-    let r = (v * 10.0).round() / 10.0;
-    if r == 0.0 { 0.0 } else { r }
-}
-
-fn round3(v: f64) -> f64 {
-    let r = (v * 1000.0).round() / 1000.0;
-    if r == 0.0 { 0.0 } else { r }
 }
 
 #[cfg(test)]
@@ -930,39 +875,76 @@ mod tests {
 
     #[test]
     fn ledger_time_weighted_accounting_buckets_and_reset() {
-        let mut ledger = PowerLedger::new(true, true);
+        let mut live = LivePower::new(true, true);
+        let mut stats = StatsLedger::default();
+        let today = "2026-12-19";
+        let yesterday = "2026-12-18";
+
+        // Seed previous day data to verify multi-range snapshot separation.
+        stats.record_power(
+            yesterday,
+            Level::Eco,
+            Mode::Away,
+            Some((20.0, 20.0 * 5.0 / 3600.0, 5000)),
+            Some(10.0),
+            Some(10.0),
+            Some(5000),
+            Some(30.0),
+        );
+
         // Initial pre-baseline warm-up sample (GPU only, no dt)
-        ledger.record(Level::Original, Mode::Daily, None, Some(20.0), None);
-        assert!(ledger.recent_w.is_empty());
-        assert_eq!(ledger.gpu_w, Some(20.0));
+        live.record(
+            today,
+            Level::Original,
+            Mode::Daily,
+            None,
+            Some(20.0),
+            None,
+            &mut stats,
+        );
+        assert!(live.recent_w.is_empty());
+        assert_eq!(live.gpu_w, Some(20.0));
 
         // 1s in Daily + Original: CPU 36W (0.01 Wh), GPU 20->20W
-        ledger.record(
+        live.record(
+            today,
             Level::Original,
             Mode::Daily,
             Some((36.0, 0.01, 1000)),
             Some(20.0),
             Some(1000),
+            &mut stats,
         );
         // 6s in Away + Eco: CPU 15W, GPU 10W (trapezoid 20->10 = 15W over 6s)
-        ledger.record(
+        live.record(
+            today,
             Level::Eco,
             Mode::Away,
             Some((15.0, 15.0 * 6.0 / 3600.0, 6000)),
             Some(10.0),
             Some(6000),
+            &mut stats,
         );
         // 10s in Game + Burst: CPU 60W, GPU 100W (trapezoid 10->100 = 55W over 10s)
-        ledger.record(
+        live.record(
+            today,
             Level::Burst,
             Mode::Game,
             Some((60.0, 60.0 * 10.0 / 3600.0, 10000)),
             Some(100.0),
             Some(10000),
+            &mut stats,
         );
 
-        let snap = ledger.snapshot(Some("Windows EMI"), Some("NVIDIA NVML"), Some("RTX Test"));
+        let snap = live.snapshot(
+            &stats,
+            today,
+            Some("Windows EMI"),
+            Some("NVIDIA NVML"),
+            Some("RTX Test"),
+        );
         assert_eq!(snap["available"], true);
+        assert_eq!(snap["retention_days"], STATS_RETENTION_DAYS);
         assert_eq!(snap["sample_seconds"], 17);
         assert_eq!(snap["cpu_w"], 60.0);
         assert_eq!(snap["gpu_w"], 100.0);
@@ -974,43 +956,78 @@ mod tests {
         assert_eq!(snap["by_level"]["eco"]["avg_w"], 30.0);
         assert_eq!(snap["by_mode"]["game"]["seconds"], 10);
         assert_eq!(snap["recent_w"].as_array().unwrap().len(), 3);
+        assert_eq!(snap["ranges"]["today"]["sample_seconds"], 17);
+        assert_eq!(snap["ranges"]["today"]["days"], 1);
+        assert_eq!(snap["ranges"]["7d"]["sample_seconds"], 22);
+        assert_eq!(snap["ranges"]["7d"]["days"], 2);
+        assert_eq!(snap["ranges"]["30d"]["sample_seconds"], 22);
 
         // Exceed 16 samples and verify rolling cap
         for _ in 0..20 {
-            ledger.record(
+            live.record(
+                today,
                 Level::Eco,
                 Mode::Away,
                 Some((10.0, 10.0 / 3600.0, 1000)),
                 Some(10.0),
                 Some(1000),
+                &mut stats,
             );
         }
-        assert_eq!(ledger.recent_w.len(), MAX_RECENT_SAMPLES);
+        assert_eq!(live.recent_w.len(), MAX_RECENT_SAMPLES);
 
-        ledger.reset();
-        let after = ledger.snapshot(Some("Windows EMI"), Some("NVIDIA NVML"), Some("RTX Test"));
+        live.reset();
+        stats.reset();
+        let after = live.snapshot(
+            &stats,
+            today,
+            Some("Windows EMI"),
+            Some("NVIDIA NVML"),
+            Some("RTX Test"),
+        );
         assert_eq!(after["sample_seconds"], 0);
         assert_eq!(after["total_wh"], 0.0);
+        assert_eq!(after["ranges"]["30d"]["sample_seconds"], 0);
         assert_eq!(after["recent_w"], json!([]));
         assert!(after["total_w"].is_null());
 
         // CPU-only & GPU-only modes
-        let mut cpu_only = PowerLedger::new(true, false);
+        let mut cpu_only = LivePower::new(true, false);
+        let mut cpu_stats = StatsLedger::default();
         cpu_only.record(
+            today,
             Level::Original,
             Mode::Daily,
             Some((25.5, 25.5 / 3600.0, 1000)),
             None,
             Some(1000),
+            &mut cpu_stats,
         );
-        let c = cpu_only.snapshot(Some("Windows EMI"), None, None);
+        let c = cpu_only.snapshot(&cpu_stats, today, Some("Windows EMI"), None, None);
         assert_eq!(c["total_w"], 25.5);
         assert!(c["gpu_w"].is_null());
 
-        let mut gpu_only = PowerLedger::new(false, true);
-        gpu_only.record(Level::Original, Mode::Daily, None, Some(18.0), None);
-        gpu_only.record(Level::Original, Mode::Daily, None, Some(18.0), Some(1000));
-        let g = gpu_only.snapshot(None, Some("NVIDIA NVML"), Some("RTX"));
+        let mut gpu_only = LivePower::new(false, true);
+        let mut gpu_stats = StatsLedger::default();
+        gpu_only.record(
+            today,
+            Level::Original,
+            Mode::Daily,
+            None,
+            Some(18.0),
+            None,
+            &mut gpu_stats,
+        );
+        gpu_only.record(
+            today,
+            Level::Original,
+            Mode::Daily,
+            None,
+            Some(18.0),
+            Some(1000),
+            &mut gpu_stats,
+        );
+        let g = gpu_only.snapshot(&gpu_stats, today, None, Some("NVIDIA NVML"), Some("RTX"));
         assert_eq!(g["total_w"], 18.0);
         assert!(g["cpu_w"].is_null());
     }
@@ -1018,11 +1035,19 @@ mod tests {
     #[test]
     fn live_telemetry_smoke() {
         let mut t = Telemetry::new();
+        let mut stats = StatsLedger::default();
+        let today = crate::system::local_date();
         let start = Instant::now();
-        t.sample(start, Level::Original, Mode::Daily);
+        t.sample(start, &today, Level::Original, Mode::Daily, &mut stats);
         std::thread::sleep(Duration::from_millis(900));
-        t.sample(Instant::now(), Level::Original, Mode::Daily);
-        let snap = t.snapshot();
+        t.sample(
+            Instant::now(),
+            &today,
+            Level::Original,
+            Mode::Daily,
+            &mut stats,
+        );
+        let snap = t.snapshot(&stats, &today);
         assert!(snap["available"].is_boolean());
         if snap["available"] == true {
             if let Some(cpu) = snap["cpu_w"].as_f64() {

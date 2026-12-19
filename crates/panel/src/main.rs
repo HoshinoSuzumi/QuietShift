@@ -14,8 +14,12 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     System::{DataExchange::*, Memory::*},
-    UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::*},
+    UI::{
+        Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow, Shell::ShellExecuteW,
+        WindowsAndMessaging::*,
+    },
 };
+const REPO_URL: &str = "https://github.com/HoshinoSuzumi/QuietShift";
 slint::include_modules!();
 #[cfg(test)]
 mod ui_tests;
@@ -141,9 +145,9 @@ fn bucket_row(label: &str, tone: &str, b: &Value) -> PowerBucketRow {
         "暂无".into()
     };
     let detail = match (b["cpu_avg_w"].as_f64(), b["gpu_avg_w"].as_f64()) {
-        (Some(c), Some(g)) => format!("CPU 均值 {c:.1}W · GPU 均值 {g:.1}W"),
-        (Some(c), None) => format!("CPU 均值 {c:.1}W"),
-        (None, Some(g)) => format!("GPU 均值 {g:.1}W"),
+        (Some(c), Some(g)) => format!("CPU {c:.1}W · GPU {g:.1}W"),
+        (Some(c), None) => format!("CPU {c:.1}W"),
+        (None, Some(g)) => format!("GPU {g:.1}W"),
         (None, None) => "暂无采样数据".into(),
     };
     let wh = if secs > 0 {
@@ -195,9 +199,30 @@ fn duration(s: u64) -> String {
         format!("{s} 秒")
     } else if s < 3600 {
         format!("{} 分钟", s / 60)
-    } else {
+    } else if s < 86_400 {
         format!("{} 小时 {} 分", s / 3600, s % 3600 / 60)
+    } else {
+        let days = s / 86_400;
+        let hours = s % 86_400 / 3600;
+        if hours == 0 {
+            format!("{days} 天")
+        } else {
+            format!("{days} 天 {hours} 时")
+        }
     }
+}
+fn parse_log_rows(arr: &Value) -> Vec<LogRow> {
+    arr.as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| LogRow {
+            time: txt(&row["time"]),
+            short_time: txt(&row["short_time"]),
+            kind: txt(&row["kind"]),
+            title: txt(&row["title"]),
+            detail: txt(&row["detail"]),
+        })
+        .collect()
 }
 fn version(v: &Value) -> SharedString {
     match v.as_str() {
@@ -301,10 +326,121 @@ fn filter_activity(app: &App) {
         .collect();
     sync_rows(app.get_matches(), results, |model| app.set_matches(model));
 }
-fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
+fn render_stats(app: &App, s: &Value) {
     let c = &s["config"];
     let observe = c["control"] == "observe";
     let automatic = c["control"] == "auto";
+    let ps = &s["power_stats"];
+    let power_available = on(&ps["available"]);
+    let range = app.get_stats_range();
+    let range_key = match range.as_str() {
+        "7d" => "7d",
+        "30d" => "30d",
+        _ => "today",
+    };
+    let active = if ps["ranges"][range_key].is_object() {
+        &ps["ranges"][range_key]
+    } else {
+        ps
+    };
+    let eco_secs = active["eco_seconds"]
+        .as_u64()
+        .unwrap_or_else(|| n(&s["eco_seconds"]));
+    let burst_secs = active["burst_seconds"]
+        .as_u64()
+        .unwrap_or_else(|| n(&s["burst_seconds"]));
+    let eco_avg = active["by_level"]["eco"]["avg_w"].as_f64();
+    let burst_avg = active["by_level"]["burst"]["avg_w"].as_f64();
+    let total_wh = active["total_wh"].as_f64().unwrap_or(0.0);
+    app.set_automatic(if observe {
+        "仅预览，不改动系统设置".into()
+    } else if automatic {
+        format!(
+            "节能 {}{}",
+            duration(eco_secs),
+            eco_avg.map_or(String::new(), |w| format!(" ({w:.1}W)"))
+        )
+        .into()
+    } else if s["pause_seconds"].is_number() {
+        format!("{}后恢复调度", duration(n(&s["pause_seconds"]))).into()
+    } else {
+        "调度已暂停".into()
+    });
+    app.set_boost_time(
+        format!(
+            "加速 {}{}",
+            duration(burst_secs),
+            burst_avg.map_or(String::new(), |w| format!(" ({w:.1}W)"))
+        )
+        .into(),
+    );
+    app.set_energy_brief(
+        if power_available && total_wh > 0.0 {
+            format!("能耗 {}", energy(total_wh))
+        } else {
+            String::new()
+        }
+        .into(),
+    );
+    app.set_power_cpu_summary(
+        domain_summary(
+            active,
+            "cpu_avg_w",
+            "cpu_peak_w",
+            "不支持或未启用",
+            ps["cpu_source"].is_string(),
+        )
+        .into(),
+    );
+    app.set_power_gpu_summary(
+        domain_summary(
+            active,
+            "gpu_avg_w",
+            "gpu_peak_w",
+            "未检测到 NVIDIA 显卡",
+            ps["gpu_source"].is_string(),
+        )
+        .into(),
+    );
+    app.set_power_total_summary(
+        if !power_available {
+            "未检测到功耗传感器".into()
+        } else {
+            let avg = active["avg_w"]
+                .as_f64()
+                .map_or("--".into(), |w| format!("{w:.1}W"));
+            format!("均耗 {avg} · 累计 {}", energy(total_wh))
+        }
+        .into(),
+    );
+    app.set_power_eco_note(eco_comparison(active, power_available).into());
+    let level_rows = [
+        ("original", "原计划", "normal"),
+        ("eco", "离开节能", "eco"),
+        ("burst", "临时加速", "burst"),
+    ]
+    .into_iter()
+    .map(|(k, label, tone)| bucket_row(label, tone, &active["by_level"][k]))
+    .collect();
+    sync_rows(app.get_power_level_rows(), level_rows, |model| {
+        app.set_power_level_rows(model)
+    });
+    let mode_rows = [
+        ("daily", "日常使用"),
+        ("away", "离开挂机"),
+        ("work", "专注工作"),
+        ("game", "游戏优先"),
+    ]
+    .into_iter()
+    .map(|(k, label)| bucket_row(label, "normal", &active["by_mode"][k]))
+    .collect();
+    sync_rows(app.get_power_mode_rows(), mode_rows, |model| {
+        app.set_power_mode_rows(model)
+    });
+}
+fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
+    let c = &s["config"];
+    let observe = c["control"] == "observe";
     app.set_online(true);
     app.set_control(txt(&c["control"]));
     app.set_power(txt(&s["power"]));
@@ -352,39 +488,6 @@ fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
     app.set_games(format!("自动发现 {} 款游戏", s["games"]).into());
     let ps = &s["power_stats"];
     let power_available = on(&ps["available"]);
-    let eco_avg = ps["by_level"]["eco"]["avg_w"].as_f64();
-    let burst_avg = ps["by_level"]["burst"]["avg_w"].as_f64();
-    let total_wh = ps["total_wh"].as_f64().unwrap_or(0.0);
-    app.set_automatic(if observe {
-        "仅预览，不改动系统设置".into()
-    } else if automatic {
-        format!(
-            "节能 {}{}",
-            duration(n(&s["eco_seconds"])),
-            eco_avg.map_or(String::new(), |w| format!(" ({w:.1}W)"))
-        )
-        .into()
-    } else if s["pause_seconds"].is_number() {
-        format!("{}后恢复调度", duration(n(&s["pause_seconds"]))).into()
-    } else {
-        "调度已暂停".into()
-    });
-    app.set_boost_time(
-        format!(
-            "加速 {}{}",
-            duration(n(&s["burst_seconds"])),
-            burst_avg.map_or(String::new(), |w| format!(" ({w:.1}W)"))
-        )
-        .into(),
-    );
-    app.set_energy_brief(
-        if power_available && total_wh > 0.0 {
-            format!("能耗 {}", energy(total_wh))
-        } else {
-            String::new()
-        }
-        .into(),
-    );
     app.set_power_available(power_available);
     app.set_power_label("实时功耗".into());
     app.set_power_total(if power_available {
@@ -406,40 +509,8 @@ fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
         .into(),
     );
     app.set_power_cpu_now(watts(&ps["cpu_w"]).into());
-    app.set_power_cpu_summary(
-        domain_summary(
-            ps,
-            "cpu_avg_w",
-            "cpu_peak_w",
-            "不支持或未启用",
-            ps["cpu_source"].is_string(),
-        )
-        .into(),
-    );
     app.set_power_gpu_now(watts(&ps["gpu_w"]).into());
-    app.set_power_gpu_summary(
-        domain_summary(
-            ps,
-            "gpu_avg_w",
-            "gpu_peak_w",
-            "未检测到 NVIDIA 显卡",
-            ps["gpu_source"].is_string(),
-        )
-        .into(),
-    );
-    app.set_power_total_summary(
-        if !power_available {
-            "未检测到功耗传感器".into()
-        } else {
-            let avg = ps["avg_w"]
-                .as_f64()
-                .map_or("--".into(), |w| format!("{w:.1}W"));
-            format!("均耗 {avg} · 累计 {}", energy(total_wh))
-        }
-        .into(),
-    );
     app.set_power_sensors(sensor_summary(ps).into());
-    app.set_power_eco_note(eco_comparison(ps, power_available).into());
     let recent: Vec<f32> = ps["recent_w"]
         .as_array()
         .into_iter()
@@ -461,29 +532,7 @@ fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
     sync_rows(app.get_power_samples(), bars.to_vec(), |model| {
         app.set_power_samples(model)
     });
-    let level_rows = [
-        ("original", "原计划", "normal"),
-        ("eco", "离开节能", "eco"),
-        ("burst", "临时加速", "burst"),
-    ]
-    .into_iter()
-    .map(|(k, label, tone)| bucket_row(label, tone, &ps["by_level"][k]))
-    .collect();
-    sync_rows(app.get_power_level_rows(), level_rows, |model| {
-        app.set_power_level_rows(model)
-    });
-    let mode_rows = [
-        ("daily", "日常使用"),
-        ("away", "离开挂机"),
-        ("work", "专注工作"),
-        ("game", "游戏优先"),
-    ]
-    .into_iter()
-    .map(|(k, label)| bucket_row(label, "normal", &ps["by_mode"][k]))
-    .collect();
-    sync_rows(app.get_power_mode_rows(), mode_rows, |model| {
-        app.set_power_mode_rows(model)
-    });
+    render_stats(app, s);
     app.set_grants(format!("有效申请 {}", n(&s["leases"])).into());
     app.set_changed(
         n(if observe {
@@ -546,19 +595,15 @@ fn render(app: &App, s: &Value, first: bool, history: &mut [f32]) {
     if !cfg!(feature = "qa") || first {
         app.set_light(c["theme"] == "light");
     }
-    let events = s["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|row| LogRow {
-            time: txt(&row["time"]),
-            kind: txt(&row["kind"]),
-            title: txt(&row["title"]),
-            detail: txt(&row["detail"]),
-        })
-        .collect();
-    sync_rows(app.get_activity(), events, |model| app.set_activity(model));
-    filter_activity(app);
+    let events = parse_log_rows(&s["events"]);
+    let total_events = s["history_total"].as_u64().unwrap_or(events.len() as u64);
+    sync_rows(app.get_recent_activity(), events.clone(), |model| {
+        app.set_recent_activity(model)
+    });
+    if total_events <= events.len() as u64 {
+        sync_rows(app.get_activity(), events, |model| app.set_activity(model));
+        filter_activity(app);
+    }
     update_list(app, s);
     let mut rules = vec![];
     for (kind, category) in [
@@ -615,6 +660,21 @@ fn action(app: &App, tx: &Sender<Value>, s: &Value, key: &str, value: &str) -> R
             };
             clip(&data)?;
             toast(app, "配置已复制")
+        }
+        "github" => {
+            let rc = unsafe {
+                ShellExecuteW(
+                    GetActiveWindow(),
+                    wide("open").as_ptr(),
+                    wide(REPO_URL).as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if rc as usize <= 32 {
+                return Err("无法打开浏览器".into());
+            }
         }
         "notices" => {
             let notices = base().join("THIRD-PARTY-NOTICES.txt");
@@ -710,7 +770,30 @@ fn start() -> Res<()> {
             }
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(v) => {
-                    let result = rpc(v.clone());
+                    let result = if v["op"] == "__fetch_history" {
+                        let mut combined = Vec::new();
+                        let mut offset = 0usize;
+                        let mut rev = v["rev"].as_u64().unwrap_or(0);
+                        loop {
+                            match rpc(json!({"op":"history","offset":offset,"limit":400})) {
+                                Ok(page) => {
+                                    rev = page["rev"].as_u64().unwrap_or(rev);
+                                    let items =
+                                        page["events"].as_array().cloned().unwrap_or_default();
+                                    let got = items.len();
+                                    combined.extend(items);
+                                    offset += got;
+                                    if got == 0 || !on(&page["has_more"]) || combined.len() >= 2000
+                                    {
+                                        break Ok(json!({"rev":rev,"events":combined}));
+                                    }
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        }
+                    } else {
+                        rpc(v.clone())
+                    };
                     if !publish((Some(v), result)) {
                         break;
                     }
@@ -720,6 +803,27 @@ fn start() -> Res<()> {
             }
         }
     });
+    let loaded_history_rev = Rc::new(std::cell::Cell::new(0u64));
+    let fetching_history_rev = Rc::new(std::cell::Cell::new(0u64));
+    let maybe_fetch_history = {
+        let tx = tx.clone();
+        let cache = latest.clone();
+        let loaded = loaded_history_rev.clone();
+        let fetching = fetching_history_rev.clone();
+        move |app: &App| {
+            if app.get_page() != 5 {
+                return;
+            }
+            let s = cache.borrow();
+            let total = s["history_total"].as_u64().unwrap_or(0);
+            let preview_len = s["events"].as_array().map_or(0, Vec::len) as u64;
+            let rev = s["history_rev"].as_u64().unwrap_or(0);
+            if total > preview_len && rev > 0 && rev != loaded.get() && rev != fetching.get() {
+                fetching.set(rev);
+                let _ = tx.send(json!({"op":"__fetch_history","rev":rev}));
+            }
+        }
+    };
     let weak = app.as_weak();
     let cache = latest.clone();
     app.on_filter_changed(move || {
@@ -735,8 +839,27 @@ fn start() -> Res<()> {
     });
     let weak = app.as_weak();
     let cache = latest.clone();
+    app.on_range_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            let s = cache.borrow();
+            if !s.is_null() {
+                render_stats(&ui, &s);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let trigger_fetch = maybe_fetch_history.clone();
+    app.on_history_opened(move || {
+        if let Some(ui) = weak.upgrade() {
+            trigger_fetch(&ui);
+        }
+    });
+    let weak = app.as_weak();
+    let cache = latest.clone();
     let history = RefCell::new([0.0; 16]);
     let missed = std::cell::Cell::new(0);
+    let loaded_rev = loaded_history_rev.clone();
+    let fetching_rev = fetching_history_rev.clone();
     app.on_receive(move || {
         let Some(app) = weak.upgrade() else { return };
         while let Ok((cmd, result)) = input.try_recv() {
@@ -749,7 +872,8 @@ fn start() -> Res<()> {
                         cache.borrow().is_null(),
                         &mut *history.borrow_mut(),
                     );
-                    *cache.borrow_mut() = status
+                    *cache.borrow_mut() = status;
+                    maybe_fetch_history(&app);
                 }
                 (None, Err(e)) => {
                     app.set_online(false);
@@ -759,8 +883,23 @@ fn start() -> Res<()> {
                         let _ = slint::quit_event_loop();
                     }
                 }
-                (Some(_), Err(e)) => toast(&app, &e),
-                (Some(v), Ok(_)) => match v["op"].as_str() {
+                (Some(v), Err(e)) => {
+                    if v["op"] == "__fetch_history" {
+                        fetching_rev.set(0);
+                    }
+                    toast(&app, &e);
+                }
+                (Some(v), Ok(payload)) => match v["op"].as_str() {
+                    Some("__fetch_history") => {
+                        fetching_rev.set(0);
+                        let rev = payload["rev"]
+                            .as_u64()
+                            .unwrap_or_else(|| v["rev"].as_u64().unwrap_or(0));
+                        loaded_rev.set(rev);
+                        let rows = parse_log_rows(&payload["events"]);
+                        sync_rows(app.get_activity(), rows, |model| app.set_activity(model));
+                        filter_activity(&app);
+                    }
                     Some("apply" | "rollback") => {
                         let _ = slint::quit_event_loop();
                     }
