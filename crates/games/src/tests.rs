@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gog::GogRecord;
 use crate::path_norm::NormalizedPath;
-use crate::{DiscoveredGame, Library, epic, gog, steam, vdf};
+use crate::{DiscoveredGame, Library, epic, gog, heuristic, steam, vdf};
 
 static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -541,4 +541,78 @@ fn deduplication_and_discover_smoke() {
     let live = Library::discover();
     let count = live.len();
     assert_eq!(live.is_empty(), count == 0);
+}
+
+#[test]
+fn launcher_agnostic_engine_signatures_identify_unregistered_games() {
+    let fx = TempFixture::new("heuristic");
+
+    let genshin_dir = fx.mkdir(r"HoYoPlay/games/Genshin Impact game");
+    fx.write_bytes(
+        r"HoYoPlay/games/Genshin Impact game/UnityPlayer.dll",
+        b"unity",
+    );
+    fx.write_bytes(
+        r"HoYoPlay/games/Genshin Impact game/GameAssembly.dll",
+        b"il2cpp",
+    );
+    fx.mkdir(r"HoYoPlay/games/Genshin Impact game/YuanShen_Data");
+    let genshin = genshin_dir.join("YuanShen.exe");
+    fx.write_bytes(r"HoYoPlay/games/Genshin Impact game/YuanShen.exe", b"exe");
+
+    let star_rail_dir = fx.mkdir(r"Star Rail/Games");
+    fx.write_bytes(r"Star Rail/Games/UnityPlayer.dll", b"unity");
+    fx.mkdir(r"Star Rail/Games/StarRail_Data");
+    let star_rail = star_rail_dir.join("StarRail.exe");
+    fx.write_bytes(r"Star Rail/Games/StarRail.exe", b"exe");
+
+    let wuthering_root = fx.mkdir(r"Kuro/Wuthering Waves Game");
+    fx.mkdir(r"Kuro/Wuthering Waves Game/Client/Binaries/Win64");
+    let paks = fx.mkdir(r"Kuro/Wuthering Waves Game/Client/Content/Paks");
+    fx.write_bytes(paks.join("pakchunk0-WindowsNoEditor.pak"), b"pak");
+    let wuthering = fx
+        .mkdir(r"Kuro/Wuthering Waves Game/Client/Binaries/Win64")
+        .join("Client-Win64-Shipping.exe");
+    fx.write_bytes(
+        r"Kuro/Wuthering Waves Game/Client/Binaries/Win64/Client-Win64-Shipping.exe",
+        b"exe",
+    );
+
+    let lib = Library::from_discovered(Vec::new(), &HashSet::new());
+
+    assert_eq!(lib.identify(&genshin), Some("Genshin Impact".to_string()));
+    assert_eq!(lib.identify(&star_rail), Some("Star Rail".to_string()));
+    assert_eq!(
+        lib.identify(&wuthering),
+        Some("Wuthering Waves".to_string())
+    );
+    assert_eq!(heuristic::game_root_score(&genshin_dir), Some(12));
+
+    // The same package must not turn an updater or helper into a game.
+    assert_eq!(lib.identify(&genshin_dir.join("Launcher.exe")), None);
+    assert_eq!(
+        lib.identify(&wuthering_root.join(r"Client/Binaries/Win64/Client-Win64-Shipping.dll")),
+        None,
+    );
+}
+
+#[test]
+fn engine_signatures_require_multiple_package_markers() {
+    let fx = TempFixture::new("heuristic-negative");
+    let weak_dir = fx.mkdir(r"Apps/UnityTool");
+    fx.write_bytes(r"Apps/UnityTool/UnityPlayer.dll", b"unity");
+    let weak_exe = weak_dir.join("UnityTool.exe");
+    fx.write_bytes(r"Apps/UnityTool/UnityTool.exe", b"exe");
+
+    let paks_only = fx.mkdir(r"Apps/PaksTool");
+    fx.mkdir(r"Apps/PaksTool/Content/Paks");
+    fx.write_bytes(r"Apps/PaksTool/Content/Paks/tool.pak", b"pak");
+    let paks_exe = paks_only.join("PaksTool.exe");
+    fx.write_bytes(r"Apps/PaksTool/PaksTool.exe", b"exe");
+
+    let lib = Library::from_discovered(Vec::new(), &HashSet::new());
+    assert_eq!(lib.identify(&weak_exe), None);
+    assert_eq!(lib.identify(&paks_exe), None);
+    assert_eq!(heuristic::game_root_score(&weak_dir), None);
+    assert_eq!(heuristic::game_root_score(&paks_only), None);
 }

@@ -10,6 +10,7 @@
 mod epic;
 mod filter;
 mod gog;
+mod heuristic;
 mod path_norm;
 mod registry;
 mod steam;
@@ -70,7 +71,8 @@ impl Library {
     /// collisions like `Game` matching `GameTwo`), selects the most specific install directory
     /// if directories nest, and rejects non-`.exe` paths, redistributables, launchers, crash
     /// handlers, anti-cheat bootstrappers, webview/browser helpers, utilities, and known
-    /// desktop non-games.
+    /// desktop non-games. When a launcher manifest is unavailable, a second
+    /// launcher-agnostic pass recognizes packaged Unity and Unreal game layouts.
     pub fn identify(&self, exe: &Path) -> Option<String> {
         let norm_exe = NormalizedPath::from_path(exe)?;
         if norm_exe.components.is_empty() {
@@ -96,12 +98,15 @@ impl Library {
             }
         }
 
-        let (entry, rel, _) = best_match?;
-        if filter::is_excluded_executable(rel) {
-            return None;
+        if let Some((entry, rel, _)) = best_match {
+            if filter::is_excluded_executable(rel) {
+                return None;
+            }
+
+            return Some(entry.name.clone());
         }
 
-        Some(entry.name.clone())
+        heuristic::identify(exe)
     }
 
     /// Returns the number of unique installed games indexed in this library.
