@@ -203,7 +203,23 @@ export component App inherits Window {
                             spacing: 16px;
                             VerticalLayout {
                                 spacing: 3px; horizontal-stretch: 1;
-                                Txt { text: root.label; font-size: 24px; font-weight: 650; }
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 8px;
+                                    Image {
+                                        y: 3px;
+                                        width: 22px;
+                                        height: 22px;
+                                        source: root.label == "游戏优先" ? @image-url("../../../lab/design/game.svg") :
+                                            root.label == "离开挂机" ? @image-url("../../../lab/design/leaf.svg") :
+                                            root.label == "专注工作" ? @image-url("../../../lab/design/cpu.svg") :
+                                            @image-url("../../../lab/design/monitor.svg");
+                                        colorize: root.label == "游戏优先" ? Ink.accent :
+                                            root.label == "离开挂机" ? Ink.success :
+                                            root.label == "专注工作" ? Ink.amber : Ink.accent;
+                                    }
+                                    Txt { text: root.label; font-size: 24px; font-weight: 650; }
+                                }
                                 Txt { text: root.reason; color: Ink.normal; }
                             }
                             VerticalLayout {
